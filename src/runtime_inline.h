@@ -155,6 +155,16 @@ R"GSRT(/* Configuration; all overridable from the compile command line. */
 #ifndef GS_STACK_STATS
 #define GS_STACK_STATS 0    /* 1: each thread program reports its stack use as it ends. */
 #endif
+/* 1: growth is checked against each stack's limit as it happens, where no
+   guard gap faults (docs/design/wasm.md §2): on by default for WebAssembly,
+   and the compiler writes the checks only into code built with it. */
+#ifndef GS_GROWTH_CHECKS
+#ifdef __EMSCRIPTEN__
+#define GS_GROWTH_CHECKS 1
+#else
+#define GS_GROWTH_CHECKS 0
+#endif
+#endif
 /* §10.4 caps a stack reservation at 2^48 bytes, which is what lets the
    compiler treat every size, count and index as fitting in 48 bits: the
    guard region enforces it, so no growth path needs its own check. */
@@ -1007,6 +1017,11 @@ R"GSRT(/* ----------------------------------------------------------------------
 )GSRT"
 R"GSRT(typedef struct {
     uint8_t *top;
+    /* Past which growth checks stop the stack (GS_GROWTH_CHECKS): its
+       region's end, or GS_GROW_SLACK bytes short of it in a program built
+       with the checks, so that a top moved up by that much at most can be
+       checked after the move. */
+    uint8_t *lim;
 } gs_stack;
 
 )GSRT"
@@ -1029,7 +1044,30 @@ GS_API void gs_raise_main_stack(void);
    main program and any one worker hold (the compiler's static counts),
    which size their registries and give hardware_threads() its cap. */
 GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
-                        uint64_t budget, int64_t mainregions, int64_t workerregions);
+                        uint64_t budget, int64_t mainregions, int64_t workerregions,
+                        int growthchecks);
+
+)GSRT"
+R"GSRT(/* Growth checks (GS_GROWTH_CHECKS): what the compiler writes after a top
+   moved up by at most GS_GROW_SLACK / 2 bytes (GS_GROWN), and before
+   writing n bytes, or n elements of esz bytes, at a top (GS_ROOM,
+   GS_ROOM_ELEMS). A failed one ends the program as a guard gap fault does. */
+#define GS_GROW_SLACK (64u << 10)
+GS_API GS_NORETURN void gs_grow_fail(const gs_stack *s);
+#if defined(__GNUC__) || defined(__clang__)
+#define GS_GROW_FAILS(c) __builtin_expect(!!(c), 0)
+#else
+#define GS_GROW_FAILS(c) (c)
+#endif
+#define GS_GROWN(s, top) \
+    do { if (GS_GROW_FAILS((uint8_t *)(top) > (s)->lim)) gs_grow_fail(s); } while (0)
+#define GS_ROOM(s, top, n) \
+    do { if (GS_GROW_FAILS((int64_t)((s)->lim - (uint8_t *)(top)) < (int64_t)(n))) \
+             gs_grow_fail(s); } while (0)
+#define GS_ROOM_ELEMS(s, top, n, esz) \
+    do { if (GS_GROW_FAILS((uint8_t *)(top) > (s)->lim || \
+                           (uint64_t)(n) > (uint64_t)((s)->lim - (uint8_t *)(top)) / (esz))) \
+             gs_grow_fail(s); } while (0)
 /* A fresh region, registered to the calling thread program. */
 GS_API uint8_t *gs_reserve_region(gs_stack *stack);
 /* The calling thread program's stack use, on stderr (GS_STACK_STATS):
@@ -1221,7 +1259,7 @@ R"GSRT(/* The compiler passes the main program's stack count and the most region
 static void gs_rt_init(int argc, char **argv, int64_t mainstacks, int64_t mainregions,
                        int64_t workerregions) {
     gs_rt_start(argc, argv, GS_STACK_RESERVE, GS_STACK_GAP, GS_STACK_BUDGET, mainregions,
-                workerregions);
+                workerregions, GS_GROWTH_CHECKS);
     gs_stack_block(mainstacks);
 }
 
@@ -1670,6 +1708,9 @@ R"GSRT(/* What a new region reserves: the usable part, which halves whenever the
    the usable part as configured, for the reports; and the page size, a
    whole number of which the usable part always is (gs_rt_start). */
 static size_t gs_region_usable, gs_region_gap, gs_region_reserve, gs_region_page;
+/* How far short of its region's end a stack's limit stops: GS_GROW_SLACK in
+   a program built with growth checks (gs_rt_start), else none. */
+static size_t gs_grow_slack;
 /* The worker running on this thread, main's being -1 (runtime_threads.h). */
 static GS_TLS int64_t gs_current_thread_id = -1;
 /* The program's address space budget for regions and the most regions its
@@ -1732,10 +1773,11 @@ static char *gs_text(char *p, const char *s) {
 
 )GSRT"
 R"GSRT(/* The report of a data stack overrunning its region into the guard gap,
-   for one write from the fault handler: whose stacks, past how much, and
-   what raises it. Fits GS_OVERFLOW_TEXT. */
-#define GS_OVERFLOW_TEXT 320
-static size_t gs_overflow_text(char *buf, const gs_region *r) {
+   for one write from the fault handler, or a growth check that failed
+   (`checked`): whose stacks, past how much, and what raises it. Fits
+   GS_OVERFLOW_TEXT. */
+#define GS_OVERFLOW_TEXT 400
+static size_t gs_overflow_text(char *buf, const gs_region *r, int checked) {
     char *p = gs_text(buf, "goose runtime error: data stack overflow: a value on ");
     if (gs_current_thread_id < 0) {
         p = gs_text(p, "main's");
@@ -1753,7 +1795,11 @@ static size_t gs_overflow_text(char *buf, const gs_region *r) {
         p = gs_text(p, " when the platform ran out of address space)");
     }
     p = gs_text(p, "; --stack-reserve or -DGS_STACK_RESERVE raises the reservation, "
-                   "up to 256 TB\n");
+                   "up to 256 TB");
+    /* In a program built with growth checks, an overrun no check stopped is
+       a compiler or runtime bug. */
+    if (gs_grow_slack && !checked) p = gs_text(p, " (no growth check stopped it: a Goose bug)");
+    *p++ = '\n';
     return (size_t)(p - buf);
 }
 
@@ -1763,7 +1809,7 @@ R"GSRT(GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
         const gs_region *r = &gs_regions[i];
         if ((uintptr_t)at - (uintptr_t)r->base < r->size) {
             char msg[GS_OVERFLOW_TEXT];
-            fwrite(msg, 1, gs_overflow_text(msg, r), stderr);
+            fwrite(msg, 1, gs_overflow_text(msg, r, 1), stderr);
             gs_end(1);
         }
     }
@@ -1860,7 +1906,7 @@ R"GSRT(static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
             }
             char msg[GS_OVERFLOW_TEXT];
             DWORD written;
-            WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)gs_overflow_text(msg, r),
+            WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)gs_overflow_text(msg, r, 0),
                       &written, NULL);
             ExitProcess(1);
         }
@@ -1983,7 +2029,7 @@ R"GSRT(static void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
         gs_region *r = &gs_regions[i];
         if ((uintptr_t)hit - (uintptr_t)r->base < r->size) {
             char msg[GS_OVERFLOW_TEXT];
-            ssize_t w = write(2, msg, gs_overflow_text(msg, r));
+            ssize_t w = write(2, msg, gs_overflow_text(msg, r, 0));
             (void)w;
             _exit(1);
         }
@@ -2090,6 +2136,108 @@ R"GSRT(/* Address space for one region, or NULL where the platform has none left
    to give: its address space or an address-space limit exhausted, or
    strict overcommit accounting, which counts even a MAP_NORESERVE mapping.
    Commit-on-touch via overcommit; the gap at the end stays PROT_NONE. */
+#ifdef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN_PTHREADS__
+void emscripten_force_exit(int status);   /* emscripten.h */
+#endif
+/* WebAssembly (docs/design/wasm.md §3, fixed partitions): linear memory
+   has no unmapped pages, so a region is a slice of it taken off the end by
+   sbrk, untouched (Emscripten's mmap would zero the whole of it), and its
+   gap cannot fault. The gap is zeroed instead, and gs_end reports a region
+   whose gap no longer is: an overrun is found as the program ends, not as
+   it happens, and may have written past the gap into the region after.
+   Growth checks (wasm.md §2) are what will catch it in time.
+
+)GSRT"
+R"GSRT(   Linear memory is never given back, so a released region goes on a free
+   list that the next reservation of its sizes takes from: a program that
+   starts thread after thread reuses the same few regions rather than
+   growing memory by a region pair per thread (milestone 4). What a region
+   held stays in it, which Goose cannot read: no read path reaches a slot
+   that was never written (goose_spec.md §5.3). */
+typedef struct gs_free_region {
+    struct gs_free_region *next;
+    size_t usable, size;
+} gs_free_region;
+static gs_free_region *gs_free_regions;
+static int gs_free_regions_lock;
+
+)GSRT"
+R"GSRT(static void gs_free_regions_acquire(void) {
+    while (__atomic_exchange_n(&gs_free_regions_lock, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&gs_free_regions_lock, __ATOMIC_RELAXED)) {}
+}
+static void gs_free_regions_release(void) {
+    __atomic_store_n(&gs_free_regions_lock, 0, __ATOMIC_RELEASE);
+}
+
+)GSRT"
+R"GSRT(static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+    gs_free_regions_acquire();
+    for (gs_free_region **at = &gs_free_regions; *at; at = &(*at)->next) {
+        gs_free_region *f = *at;
+        if (f->usable == usable && f->size == size) {
+            *at = f->next;
+            gs_free_regions_release();
+            return (uint8_t *)f;
+        }
+    }
+    gs_free_regions_release();
+    uintptr_t align = (uintptr_t)gs_page_size;
+    void *p = sbrk((intptr_t)(size + align));
+    if (p == (void *)-1) return NULL;
+    uint8_t *base = (uint8_t *)(((uintptr_t)p + align - 1) / align * align);
+    memset(base + usable, 0, size - usable);
+    return base;
+}
+
+)GSRT"
+R"GSRT(static GS_NORETURN void gs_end(int code);
+
+)GSRT"
+R"GSRT(/* Whether a region's gap was written, reported as a native overflow is. */
+static int gs_gap_overrun(const gs_region *r) {
+    for (const uint8_t *p = r->base + r->usable; p < r->base + r->size; p++) {
+        if (*p) {
+            char msg[GS_OVERFLOW_TEXT];
+            ssize_t w = write(2, msg, gs_overflow_text(msg, r, 0));
+            (void)w;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+)GSRT"
+R"GSRT(/* Back on the free list, once its gap is known to be untouched: a worker's
+   regions are checked here, as its thread program ends, and main's at
+   gs_end. */
+static void gs_release_region(const gs_region *r) {
+    if (gs_gap_overrun(r)) gs_end(1);
+    gs_free_region *f = (gs_free_region *)r->base;
+    f->usable = r->usable;
+    f->size = r->size;
+    gs_free_regions_acquire();
+    f->next = gs_free_regions;
+    gs_free_regions = f;
+    gs_free_regions_release();
+}
+
+)GSRT"
+R"GSRT(/* The regions of this thread program whose gap was written: one report, of
+   the first. */
+static int gs_gaps_overrun(void) {
+    for (long i = 0; i < gs_nregions; i++)
+        if (gs_gap_overrun(&gs_regions[i])) return 1;
+    return 0;
+}
+
+)GSRT"
+R"GSRT(/* For a main that returns: gs_end checks the gaps itself. */
+static void gs_gaps_at_exit(void) {
+    if (gs_gaps_overrun()) _Exit(1);
+}
+#else
 static uint8_t *gs_os_reserve(size_t usable, size_t size) {
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS
@@ -2114,6 +2262,7 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
 R"GSRT(static void gs_release_region(const gs_region *r) {
     if (munmap(r->base, r->size)) gs_panic("cannot release data stack address space");
 }
+#endif
 
 )GSRT"
 R"GSRT(/* Faults are handled as before gs_regions_init (gs_rt_stop). */
@@ -2148,9 +2297,18 @@ R"GSRT(static GS_NORETURN void gs_end(int code) {
     gs_jit_exit(code);
 #else
     if (!gs_end_first()) gs_park();
+    #ifdef __EMSCRIPTEN__
+        if (gs_gaps_overrun()) code = 1;
+    #endif
     fflush(NULL);
     #ifdef __TINYC__
         if (gs_current_thread_id < 0) exit(code);
+    #endif
+    #ifdef __EMSCRIPTEN_PTHREADS__
+        /* With threads main runs on a worker (PROXY_TO_PTHREAD), where
+           _Exit would end that worker alone: the browser's own thread ends
+           the program, and every worker with it. */
+        emscripten_force_exit(code);
     #endif
     _Exit(code);
 #endif
@@ -2189,6 +2347,8 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_regions[i].stack = stack;
     gs_regions[i].committed = p;
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
+    size_t slack = gs_grow_slack < usable / 2 ? gs_grow_slack : usable / 2;
+    stack->lim = p + usable - slack;
 
 )GSRT"
 R"GSRT(    /* Region bases agree in their low 16 or more address bits (Windows
@@ -2212,7 +2372,12 @@ R"GSRT(/* Returns the pages [start, start + len) of one region to the OS, which
    (gs_trim_memory says why). gs_trim_memory and slice_pool's trim
    (gs_slice_pool_trim) share it. 0 means the OS refused. */
 static int gs_discard_pages(uintptr_t start, size_t len) {
-#ifdef _WIN32
+#if defined(__EMSCRIPTEN__)
+    /* Linear memory is never given back (gs_os_reserve), and Emscripten's
+       madvise does nothing: zero the pages, as the callers expect. */
+    memset((void *)start, 0, len);
+    return 1;
+#elif defined(_WIN32)
     return VirtualFree((void *)start, len, MEM_DECOMMIT) != 0;
 #elif defined(__APPLE__)
     return mmap((void *)start, len, PROT_READ | PROT_WRITE,
@@ -2222,6 +2387,35 @@ static int gs_discard_pages(uintptr_t start, size_t len) {
        untouched rest of a reservation costs it little. */
     return madvise((void *)start, len, MADV_DONTNEED) == 0;
 #endif
+}
+
+)GSRT"
+R"GSRT(/* A growth check that failed (GS_GROWN, GS_ROOM): the report a fault in the
+   stack's guard gap gives. */
+GS_API GS_NORETURN void gs_grow_fail(const gs_stack *s) {
+    for (long i = 0; i < gs_nregions; i++) {
+        if (gs_regions[i].stack == s) {
+            char msg[GS_OVERFLOW_TEXT];
+            size_t n = gs_overflow_text(msg, &gs_regions[i], 1);
+            fwrite(msg, 1, n, stderr);
+            gs_end(1);
+        }
+    }
+    gs_panic("data stack overflow");
+}
+
+)GSRT"
+R"GSRT(/* The stack whose region holds `top`, which a slice pool's freelist moved
+   up, checked as GS_GROWN checks generated code's tops: the freelist
+   helpers take a top, not its stack. */
+static void gs_top_grown(const uint8_t *top) {
+    for (long i = 0; i < gs_nregions; i++) {
+        const gs_region *r = &gs_regions[i];
+        if ((uintptr_t)(top - 1) - (uintptr_t)r->base < r->size) {
+            if (top > r->stack->lim) gs_grow_fail(r->stack);
+            return;
+        }
+    }
 }
 
 )GSRT"
@@ -2331,6 +2525,7 @@ R"GSRT(static int64_t gs_sp_newnode(gs_sppath *p) {
         return i;
     }
     *p->top += GS_SPAN_NODE;
+    gs_top_grown(*p->top);
     return (*p->n)++;
 }
 
@@ -3417,13 +3612,15 @@ GS_API void gs_raise_main_stack(void) {
 
 )GSRT"
 R"GSRT(GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
-                        uint64_t budget, int64_t mainregions, int64_t workerregions) {
+                        uint64_t budget, int64_t mainregions, int64_t workerregions,
+                        int growthchecks) {
     /* A host's goose_init of a second program (an image it reloaded, say)
        over the regions of the first, which share this runtime: starting
        would forget them rather than release them. */
     if (gs_regions)
         gs_panic("a program is already started in this process: call its goose_exit first");
     gs_argc = argc;
+    gs_grow_slack = growthchecks ? GS_GROW_SLACK : 0;
     gs_argv = argv;
     /* A region's usable part is whole pages: the guard gap behind it has to
        start on a page to be protected, and on Windows a stack would run on
@@ -3468,6 +3665,9 @@ R"GSRT(GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t
        --shared library has not. Record the bounds as they stand. */
     gs_native_stack_init();
     gs_scan_init();
+    #ifdef __EMSCRIPTEN__
+        atexit(gs_gaps_at_exit);
+    #endif
 }
 
 )GSRT"
@@ -4345,6 +4545,8 @@ R"GSRT(/* Appends n bytes to the u8[>..] a builder reference points at: the
    the header's count grows. */
 static void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+    /* As GS_ROOM: C can append any amount, so before the copy. */
+    if (b.stk->lim && (int64_t)(b.stk->lim - b.stk->top) < n) gs_grow_fail(b.stk);
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;
@@ -6441,11 +6643,14 @@ R"GSRT(#ifndef GOOSE_H
 
 )GSRT"
 R"GSRT(#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 )GSRT"
 R"GSRT(typedef struct {
     uint8_t *top;
+    uint8_t *lim;   /* Where its growth stops (the runtime's gs_stack). */
 } gs_stack;
 
 )GSRT"
@@ -6460,6 +6665,12 @@ R"GSRT(/* Appends n bytes to the u8[>..] a builder reference points at: the
    the header's count grows. */
 static inline void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+    /* A library built for a JIT run has no runtime to report through. */
+    if (b.stk->lim && (int64_t)(b.stk->lim - b.stk->top) < n) {
+        fputs("goose runtime error: data stack overflow: C appended past the stack's "
+              "reservation\n", stderr);
+        exit(1);
+    }
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;
