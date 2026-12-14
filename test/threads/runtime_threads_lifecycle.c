@@ -57,6 +57,27 @@ static void *counted_realloc(void *p, size_t size) {
     return q;
 }
 
+/* gs_aligned_calloc hands stack blocks and globals instances out with the
+   aligned pair (runtime.h); they go into the same count. */
+#ifdef _WIN32
+static void *counted_aligned_malloc(size_t size, size_t align) {
+    void *p = _aligned_malloc(size, align);
+    if (p) counter_add(&live_allocations, 1);
+    return p;
+}
+
+static void counted_aligned_free(void *p) {
+    if (p) counter_add(&live_allocations, -1);
+    _aligned_free(p);
+}
+#else
+static void *counted_aligned_alloc(size_t align, size_t size) {
+    void *p = aligned_alloc(align, size);
+    if (p) counter_add(&live_allocations, 1);
+    return p;
+}
+#endif
+
 #ifdef _WIN32
 static void *counted_virtual_alloc(void *base, SIZE_T size, DWORD kind, DWORD prot) {
     void *p = VirtualAlloc(base, size, kind, prot);
@@ -91,6 +112,12 @@ static int counted_munmap(void *base, size_t size) {
 #define calloc counted_calloc
 #define free counted_free
 #define realloc counted_realloc
+#ifdef _WIN32
+#define _aligned_malloc counted_aligned_malloc
+#define _aligned_free counted_aligned_free
+#else
+#define aligned_alloc counted_aligned_alloc
+#endif
 #define GS_NEED_THREADS 1
 #define GS_MAX_STACKS 8
 #define GS_STACK_RESERVE (256u << 10)
@@ -104,6 +131,14 @@ static gs_cond test_cond = GS_COND_INIT;
 static int gate_open, waiters_ready;
 static int64_t descendant_id;
 
+/* A stack's region: the one its init reserved, whose page-aligned base the
+   stack's top starts colored from. */
+static gs_region *stack_region(gs_stack *s) {
+    for (long i = 0; i < gs_nregions; i++)
+        if (gs_regions[i].stack == s) return &gs_regions[i];
+    return NULL;
+}
+
 static void exercise_stacks(uint8_t *args) {
     int64_t stamp;
     memcpy(&stamp, args, sizeof(stamp));
@@ -111,12 +146,16 @@ static void exercise_stacks(uint8_t *args) {
     gs_stack_block(GS_MAX_STACKS);
     check(gs_nregions == GS_MAX_STACKS, "worker owns its region registry");
     for (int i = 0; i < GS_MAX_STACKS; ++i) {
+        gs_region *r = stack_region(GS(i));
+        check(r && GS(i)->top >= r->base && GS(i)->top - r->base < 4096,
+              "a stack's top starts at its region's colored offset");
         GS(i)->top[0] = (uint8_t)stamp;
-        GS(i)->top[GS_STACK_RESERVE - 1] = (uint8_t)(stamp + i);
+        r->base[r->usable - 1] = (uint8_t)(stamp + i);
     }
     for (int i = 0; i < GS_MAX_STACKS; ++i) {
+        gs_region *r = stack_region(GS(i));
         check(GS(i)->top[0] == (uint8_t)stamp, "concurrent mappings are disjoint");
-        check(GS(i)->top[GS_STACK_RESERVE - 1] == (uint8_t)(stamp + i),
+        check(r->base[r->usable - 1] == (uint8_t)(stamp + i),
               "last usable page is accessible");
     }
 }
@@ -154,7 +193,7 @@ static void waiting_worker(uint8_t *args) {
    worker's storage is released as on a return. */
 static void aborting_worker(uint8_t *args) {
     exercise_stacks(args);
-    gs_gl = calloc(1, 64);
+    gs_gl = gs_aligned_calloc(64);
     check(gs_gl != NULL, "allocate a globals instance");
     gs_abort(GS_E_ASSERT, __FILE__, __LINE__);
 }
