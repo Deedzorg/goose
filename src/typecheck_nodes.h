@@ -83,10 +83,12 @@ inline Val StrLit::Check(TypeCheck &tc, TypeExpr *expected) {
 
 inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     if (!expansionerror.empty()) tc.Error(this, string(expansionerror));
-    if (auto vd = tc.LookupVar(name, ns, this)) {
+    if (auto vd = bound ? bound : tc.LookupVar(name, ns, this)) {
         vdef = vd;
+        linearmove = false;
         if (tc.deferbodies) tc.NoteDeferMention(vd);
         tc.RequireAssigned(vd, this);
+        if (vd->linear) tc.UseLinear(vd, this);
         Val v;
         auto t = vd->narrowed ? vd->narrowed : vd->type;
         v.type = tc.LoadType(t);
@@ -158,6 +160,7 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     FnSpec *env = nullptr;
     if (auto fns = tc.LookupLocalFns(name, env); !fns.empty()) {
         fnref = fns[0];
+        WarnDeprecatedValue(tc, this, fns);
         Val v;
         v.type = tc.fntype;
         v.fnv = tc.LocalFnValue(fns, env);
@@ -165,6 +168,7 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
     }
     if (auto &cands = tc.ast.LookupFunctions(name, ns); !cands.empty()) {
         fnref = cands[0];
+        WarnDeprecatedValue(tc, this, cands);
         for (auto sf : cands)
             if (sf->brokensig) throw Abandoned {};
         Val v;
@@ -256,6 +260,17 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
         setlitelems();
         return v;
     }
+    if (elems.empty() && !fillval && expected && expected->kind == TY_SLICE && expected->lq) {
+        // [] at a linear slice is the empty run, which holds nothing and
+        // views nothing (docs/design/ownership.md 4.6): what a take()
+        // leaves behind. It points nowhere, so a variable it initializes
+        // takes its first binding from the run it is given later, at
+        // whatever depth that one's pool is.
+        v.type = expected;
+        v.SetUnknown();
+        v.writable = true;
+        return v;
+    }
     if (elems.empty() && !elem) {
         // [] adapts to any array type; callers re-check with an expected type
         // or report the missing context.
@@ -308,6 +323,13 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
     variant = nullptr;
     if (!implicit) tc.ConstNamesIn(type);
     auto t = tc.Subst(type);
+    // A name that names nothing is no type to build here: say unknown type,
+    // as a declaration's does. Subst leaves an unbound generic as it is for
+    // ValidateType to report, and a literal's type is none ValidateType sees;
+    // an opaque name stands for an exemplar's type variable, which keeps the
+    // construction error below.
+    if (t->kind == TY_GENERIC && !t->named->opaque)
+        tc.Error(this, cat("unknown type: ", t->named->name));
     if (t->kind == TY_VARIANT) {
         if (t->var->adt->kind != TY_ENUM)
             tc.Error(this, cat("variant literal of non-ADT type ", tc.TypeStr(t->var->adt)));
@@ -395,6 +417,8 @@ inline Val StructLit::Check(TypeCheck &tc, TypeExpr *expected) {
             for (size_t i = 0; i < inst->ftypes.size(); i++)
                 if (inst->ftypes[i]) tc.RootComponent(tc.rootowner, t, (int)i);
         }
+        // Starting a coroutine is the use of it that a call is of a function.
+        if (st->coro) WarnDeprecatedFn(tc, this, st->coro);
         auto deep = tc.CheckInits(this, st->fields, inst->ftypes, st->name, t);
         Val v;
         v.type = t;
@@ -438,15 +462,29 @@ inline Val Binary::Check(TypeCheck &tc, TypeExpr *) {
     tc.ForgetCastAlt(this);
     if (op == T_DOTEQ || op == T_DOTNEQ) return tc.CheckRefIdentity(this);
     if (op == T_ANDAND || op == T_OROR) return tc.CheckLogical(this);
+    // An == of an array and a slice checks its operands again, as slices
+    // (CheckBinaryResult): from here, where they may do anything to the flow.
+    TypeCheck::FlowMark entry;
+    auto marked = (op == T_EQ || op == T_NEQ) &&
+                  (TypeCheck::MayAffectFlow(left) || TypeCheck::MayAffectFlow(right));
+    if (marked) entry = tc.MarkFlow();
     auto lv = tc.Operand(left);
     auto rv = tc.Operand(right);
-    return tc.CheckBinaryResult(this, lv, rv);
+    return tc.CheckBinaryResult(this, lv, rv, marked ? &entry : nullptr);
 }
 
 inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     TypeCheck::DestScope ds(tc, TypeCheck::Dest {});
     if (incomplete) tc.IncompleteDot(this);
-    // EnumName.Variant: a payload-less variant constant (§3.5).
+    // EnumName.Variant, or EnumName<T>.Variant of a generic enum: a
+    // payload-less variant constant (§3.5).
+    if (enumtype) {
+        tc.ConstNamesIn(enumtype);
+        auto t = tc.Subst(enumtype);
+        if (t->kind != TY_ENUM)
+            tc.Error(this, cat(tc.TypeStr(t), " is not an enum: it has no variant ", name));
+        return tc.CheckVariantConst(this, t->enu->en, t);
+    }
     if (auto id = Is<Ident>(obj); id && id->expansionerror.empty()) {
         const FnValBind *fb;
         if (!tc.LookupVar(id->name, id->ns) && !tc.LookupTypeParam(id->name, fb) && !fb)
@@ -458,8 +496,7 @@ inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
     obj->exprtype = ov.type;
     auto t = ov.type;
     if (t->kind == TY_REF) {
-        if (t->ref->optional)
-            tc.Error(this, "optional value must be narrowed (if/guard/assert) before use");
+        if (t->ref->optional) tc.OptionalDerefError(obj, this);
         t = t->ref->sub;  // Auto-deref; ov's roots are already the pointee's owner.
         // As DerefLValue.
         ov.ClearReads();
@@ -501,23 +538,13 @@ inline Val SliceExpr::Check(TypeCheck &tc, TypeExpr *) {
     tc.DerefLValue(lv, obj);
     tc.SliceProvenance(lv, obj);
     TypeExpr *elem;
-    if (lv.type->kind == TY_SLICE) {
-        elem = lv.type->sub;
-        if (tc.ClassOf(elem) != SC_FIXED && (lo || hi))
-            tc.Error(this, "slices of variable-size elements can only be re-sliced "
-                           "whole ([..])");
-    } else if (lv.type->kind == TY_ARRAY) {
-        elem = lv.type->arr->sub;
-        if (tc.ClassOf(elem) != SC_FIXED && (lo || hi))
-            tc.Error(this, "arrays of variable-size elements can only be sliced "
-                           "whole ([..])");
-    } else {
-        tc.Error(this, cat("cannot slice a value of type ", tc.TypeStr(lv.type)));
-    }
-    // A comparison's view reads no link out of what it compares (§4.5).
-    if (lv.intemp && !cmpview) tc.NoRelRefTempRead(obj, lv.type, elem);
+    if (lv.type->kind == TY_SLICE) elem = lv.type->sub;
+    else if (lv.type->kind == TY_ARRAY) elem = lv.type->arr->sub;
+    else tc.Error(this, cat("cannot slice a value of type ", tc.TypeStr(lv.type)));
+    if (lv.intemp) tc.NoRelRefTempRead(obj, lv.type, elem);
     if (lo) tc.CheckIntAny(lo);
     if (hi) tc.CheckIntAny(hi);
+    if (lo && tc.ClassOf(elem) != SC_FIXED) tc.CheckCursorBound(this, lv.type);
     Val v;
     v.type = tc.ast.SliceOf(elem, line);
     v.SetProv(lv);
@@ -570,6 +597,22 @@ inline Val AsCast::Check(TypeCheck &tc, TypeExpr *) {
         if (!IsIntT(st))
             tc.Error(this, cat("only an integer converts to ", tc.TypeStr(tt), ", not ",
                                tc.TypeStr(st), " (§3.11)"));
+        tc.RequireIndexArray(tt, this, cat("converting to ", tc.TypeStr(tt)));
+        auto at = tt->ix->arr->type;
+        if (at && IsArrayKind(at, A_FIXED) && cv.ck == CK_INT) {
+            auto len = tc.ArraySize(at->arr);
+            auto ok = (cv.uns || cv.ival >= 0) &&
+                      (tt->ix->upto ? (uint64_t)cv.ival <= (uint64_t)len
+                                    : (uint64_t)cv.ival < (uint64_t)len);
+            if (!ok)
+                tc.Error(this, cat("constant ", cv.uns ? cat((uint64_t)cv.ival) : cat(cv.ival),
+                                   " is out of range for ", tc.TypeStr(tt), " (",
+                                   tt->ix->arr->name, " has length ", len, ", §3.11)"));
+            if (!FitsIntStorage(cv.ival, cv.uns, tt->intstorage))
+                tc.Error(this, cat("constant ", cv.uns ? cat((uint64_t)cv.ival) : cat(cv.ival),
+                                   " does not fit in ", IntStorageName(tt->intstorage),
+                                   " for ", tc.TypeStr(tt), " (§3.11)"));
+        }
         return v;
     }
     tc.NoteCast(this, raw, cv, v);
@@ -581,7 +624,21 @@ inline Val RangeExpr::Check(TypeCheck &tc, TypeExpr *) {
 }
 
 inline Val ConstFor::Check(TypeCheck &tc, TypeExpr *) {
-    tc.Error(this, "const for is only valid in statement or constructor initializer lists");
+    tc.Error(this, "const for is only valid in statement, constructor initializer or match arm lists");
+}
+
+inline Val ConstIf::Check(TypeCheck &tc, TypeExpr *) {
+    tc.Error(this, "const if is only valid in statement, constructor initializer or match arm lists");
+}
+
+inline Val ConstAssert::Check(TypeCheck &tc, TypeExpr *) {
+    tc.Error(this, "const assert is only valid as a statement");
+}
+
+inline Val ConstQuery::Check(TypeCheck &tc, TypeExpr *) {
+    tc.Error(this, cat(query == Q_SAME ? "same" : query == Q_HOLDS_LINEAR ? "holds_linear"
+                                                                       : "has_default",
+                       " is only valid in a const if or const assert condition"));
 }
 
 inline Val Block::Check(TypeCheck &tc, TypeExpr *expected) {
@@ -640,6 +697,8 @@ inline Val Defer::Check(TypeCheck &tc, TypeExpr *) {
     tc.CheckDefer(this);
     return tc.VoidVal();
 }
+
+inline Val Yield::Check(TypeCheck &tc, TypeExpr *) { return tc.CheckYield(this); }
 
 inline Val FunVal::Check(TypeCheck &tc, TypeExpr *) {
     tc.Error(this, "function values can only be passed to calls (§7.6)");

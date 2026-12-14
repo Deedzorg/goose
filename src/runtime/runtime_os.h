@@ -3,14 +3,19 @@
    this follows. */
 
 #include <time.h>
+#include <sys/stat.h>
 #ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <dlfcn.h>
-#include <sys/stat.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#endif
+#if defined(__linux__)
+#include <sys/random.h>
+#elif !defined(__APPLE__)
+#include <unistd.h>
 #endif
 #endif
 
@@ -126,28 +131,120 @@ static int gs_os_kind(const gs_os_char *p) {
 #endif
 }
 
-/* Appends the whole file; on a failure, nothing. */
-GS_API uint8_t gs_os_read_file(sl_u8 path, gs_rref out) {
+static FILE *gs_os_open_read(sl_u8 path) {
     gs_os_char p[GS_OS_PATH_MAX];
-    if (gs_os_native(path, p) < 0) return 0;
-    FILE *f = gs_os_fopen(p, "rb");
-    if (!f) return 0;
+    if (gs_os_native(path, p) < 0) return NULL;
+    return gs_os_fopen(p, "rb");
+}
+
+/* A size hint from the open file, not its path. A zero-size regular file
+   can still yield bytes (procfs), and a file can shrink or grow while read,
+   so this is never used as an end-of-file test. */
+static int64_t gs_os_regular_size(FILE *f) {
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_fstat64(_fileno(f), &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return 0;
+#else
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+#endif
+    return st.st_size > 0 ? (int64_t)st.st_size : 0;
+}
+
+/* Read a known-size part straight into the builder's unused data stack.
+   A kernel read cannot rely on Goose's userspace fault handler: stay
+   entirely inside the usable region (not its guard gap), and on Windows
+   commit each destination chunk explicitly. If the hint won't fit, or
+   committing it fails, leave the rest to the ordinary buffered path,
+   which reports a stack overflow only if bytes really overrun the stack. */
+static int64_t gs_os_read_direct(FILE *f, int64_t max, gs_rref out) {
+    gs_region *region = NULL;
+    for (long i = 0; i < gs_nregions; i++) {
+        if (gs_regions[i].stack == out.stk) {
+            region = &gs_regions[i];
+            break;
+        }
+    }
+    if (!region) return 0;
+    uintptr_t used = (uintptr_t)out.stk->top - (uintptr_t)region->base;
+    if (used > region->usable || (uint64_t)max > region->usable - used) return 0;
+    int64_t got = 0;
+    while (got < max) {
+        int64_t left = max - got;
+        size_t want = left < (1 << 20) ? (size_t)left : (1u << 20);
+#ifdef _WIN32
+        uintptr_t at = (uintptr_t)out.stk->top, page = gs_page_size;
+        uintptr_t start = at / page * page;
+        size_t span = (size_t)((at - start + want + page - 1) / page * page);
+        /* There may be decommitted pages below the commit mark after a
+           trim, so commit this range even when it is below the mark. */
+        if (!VirtualAlloc((void *)start, span, MEM_COMMIT, PAGE_READWRITE)) break;
+        if (start + span > (uintptr_t)region->committed)
+            region->committed = (uint8_t *)(start + span);
+#endif
+        size_t n = fread(out.stk->top, 1, want, f);
+        out.stk->top += n;
+        out.hdr->len += (int64_t)n;
+        got += (int64_t)n;
+        if (n < want) break;
+    }
+    return got;
+}
+
+/* Appends up to max bytes from offset. On a read error, roll back the
+   builder. Read the first chunk the old way: small reads pay no extra
+   stat or region lookup, and streams with no useful size keep working. */
+static int64_t gs_os_read_stream(FILE *f, int64_t offset, int64_t max, gs_rref out) {
     int64_t len = out.hdr->len;
     uint8_t *top = out.stk->top;
     uint8_t buf[65536];
-    for (;;) {
-        size_t n = fread(buf, 1, sizeof buf, f);
+    int64_t got = 0;
+    while (got < max) {
+        int64_t left = max - got;
+        size_t want = left < (int64_t)sizeof buf ? (size_t)left : sizeof buf;
+        size_t n = fread(buf, 1, want, f);
         if (n == 0) break;
         gs_bld_append(out, buf, (int64_t)n);
+        got += (int64_t)n;
+        if (got == (int64_t)sizeof buf && n == sizeof buf && got < max) {
+            int64_t size = gs_os_regular_size(f);
+            if (size > offset && size - offset > got) {
+                int64_t rest = size - offset - got;
+                if (rest > max - got) rest = max - got;
+                got += gs_os_read_direct(f, rest, out);
+            }
+        }
     }
-    int bad = ferror(f);
-    fclose(f);
-    if (bad) {
+    if (ferror(f)) {
         out.hdr->len = len;
         out.stk->top = top;
-        return 0;
+        return -1;
     }
-    return 1;
+    return got;
+}
+
+/* Appends the whole file; on a failure, nothing. */
+GS_API uint8_t gs_os_read_file(sl_u8 path, gs_rref out) {
+    FILE *f = gs_os_open_read(path);
+    if (!f) return 0;
+    int64_t got = gs_os_read_stream(f, 0, INT64_MAX, out);
+    fclose(f);
+    return got >= 0;
+}
+
+GS_API int64_t gs_os_read_file_range(sl_u8 path, int64_t offset, int64_t max, gs_rref out) {
+    if (offset < 0 || max < 0) return -1;
+    FILE *f = gs_os_open_read(path);
+    if (!f) return -1;
+#ifdef _WIN32
+    int seek_ok = _fseeki64(f, offset, SEEK_SET) == 0;
+#else
+    off_t pos = (off_t)offset;
+    int seek_ok = (int64_t)pos == offset && fseeko(f, pos, SEEK_SET) == 0;
+#endif
+    int64_t got = seek_ok ? gs_os_read_stream(f, offset, max, out) : -1;
+    fclose(f);
+    return got;
 }
 
 /* write_file and append_file. */
@@ -188,7 +285,7 @@ GS_API uint8_t gs_os_rename_file(sl_u8 from, sl_u8 to) {
     gs_os_char f[GS_OS_PATH_MAX], t[GS_OS_PATH_MAX];
     if (gs_os_native(from, f) < 0 || gs_os_native(to, t) < 0) return 0;
 #ifdef _WIN32
-    return gs_os_replace(f, t);
+    return (uint8_t)gs_os_replace(f, t);
 #else
     if (rename(f, t) != 0) return 0;
     gs_os_sync_dir(t);
@@ -528,11 +625,28 @@ GS_API uint8_t gs_os_resource_dir(gs_rref out) {
     int n = gs_os_resource_native(path);
     if (!n) return 0;
 #ifdef _WIN32
-    return gs_os_append_wide(out, path, n);
+    return (uint8_t)gs_os_append_wide(out, path, n);
 #else
     gs_bld_append(out, path, (int64_t)n);
     return 1;
 #endif
+}
+
+/* The shortest digits of a finite double (runtime_ext.h). */
+GS_API int64_t gs_f64_digits(double x, sl_u8 dig, int64_t *point) {
+    uint64_t b, frac;
+    char buf[20];
+    int k, n, bexp;
+    if (x != x || isinf(x) || x == 0) return 0;
+    memcpy(&b, &x, sizeof b);
+    bexp = (int)(b >> 52) & 0x7FF;
+    frac = b & (((uint64_t)1 << 52) - 1);
+    n = gs_float_digits(bexp ? frac | (uint64_t)1 << 52 : frac, (bexp ? bexp - 1 : 0) - 1074,
+                        53, -1074, buf, &k);
+    if (n > dig.len) n = (int)dig.len;
+    memcpy(dig.data, buf, (size_t)n);
+    *point = k;
+    return n;
 }
 
 /* ---- Dynamic externs: the libraries the program's extern blocks name ---- */
@@ -786,16 +900,125 @@ GS_API void gs_os_sleep_ms(int64_t ms) {
         ms -= part;
     }
 #else
-    struct timespec ts;
+    /* A signal whose handler runs ends nanosleep early (EINTR), SA_RESTART
+       or not: a profiler's SIGPROF, a SIGCHLD handler. The sleep goes on to
+       a deadline on the monotonic clock rather than for what nanosleep says
+       is left, which loses the time each handler takes. */
+    struct timespec end, now, ts;
     ts.tv_sec = (time_t)(ms / 1000);
     ts.tv_nsec = (long)((ms % 1000) * 1000000);
-    nanosleep(&ts, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += ts.tv_sec;
+    end.tv_nsec += ts.tv_nsec;
+    if (end.tv_nsec >= 1000000000) {
+        end.tv_sec++;
+        end.tv_nsec -= 1000000000;
+    }
+    while (nanosleep(&ts, NULL) != 0 && errno == EINTR) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        ts.tv_sec = end.tv_sec - now.tv_sec;
+        ts.tv_nsec = end.tv_nsec - now.tv_nsec;
+        if (ts.tv_nsec < 0) {
+            ts.tv_sec--;
+            ts.tv_nsec += 1000000000;
+        }
+        if (ts.tv_sec < 0) break;
+    }
 #endif
 }
 
-/* Entropy for seeding a PRNG (not cryptographic): /dev/urandom where there
-   is one; on Windows a splitmix64 mix of the clocks, the process id and an
-   address, which needs no library beyond the runtime's. */
+/* Cryptographically secure random bytes from the OS into p[0..n): 1, or 0
+   if it gives none. Windows: ProcessPrng (bcryptprimitives.dll, Windows 10
+   and later, what Go and Rust use), else RtlGenRandom (advapi32.dll's
+   SystemFunction036), each looked up when first needed, so that a program
+   links no library beyond the runtime's (TinyCC's .def files list neither).
+   Apple: arc4random_buf(3), which never fails; the iOS SDK declares no
+   getentropy. Elsewhere getentropy(3), 256 bytes a call, else /dev/urandom. */
+#ifdef _WIN32
+typedef BOOL (WINAPI *gs_os_process_prng)(PBYTE, SIZE_T);
+typedef BOOLEAN (WINAPI *gs_os_rtl_gen_random)(PVOID, ULONG);
+
+/* A function of a system DLL: from the copy already loaded, else from one
+   loaded out of System32 only, as Go does. bcryptprimitives.dll is not a
+   KnownDLL, so a plain LoadLibraryW would look in the application's
+   directory first, and a DLL placed there would supply the program's keys. */
+static FARPROC gs_os_system_proc(const wchar_t *dll, const char *name) {
+    HMODULE h = GetModuleHandleW(dll);
+    if (!h) h = LoadLibraryExW(dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return h ? GetProcAddress(h, name) : NULL;
+}
+
+static int gs_os_entropy(uint8_t *p, size_t n) {
+    /* The function pointers themselves are published, with full barriers,
+       so a thread that sees one sees it whole (ARM64 too). Workers racing
+       the first call each look it up and find the same function. */
+    static PVOID volatile prng_fn, rtl_fn;
+    gs_os_process_prng prng = (gs_os_process_prng)InterlockedCompareExchangePointer(&prng_fn, NULL, NULL);
+    gs_os_rtl_gen_random rtl = (gs_os_rtl_gen_random)InterlockedCompareExchangePointer(&rtl_fn, NULL, NULL);
+    if (!prng && !rtl) {
+        prng = (gs_os_process_prng)gs_os_system_proc(L"bcryptprimitives.dll", "ProcessPrng");
+        if (prng) InterlockedExchangePointer(&prng_fn, (PVOID)prng);
+        else {
+            rtl = (gs_os_rtl_gen_random)gs_os_system_proc(L"advapi32.dll", "SystemFunction036");
+            if (rtl) InterlockedExchangePointer(&rtl_fn, (PVOID)rtl);
+        }
+    }
+    /* ProcessPrng always returns TRUE. */
+    if (prng) return prng(p, n) ? 1 : 0;
+    if (!rtl) return 0;
+    while (n > 0) {
+        ULONG part = n > 0x40000000u ? 0x40000000u : (ULONG)n;
+        if (!rtl(p, part)) return 0;
+        p += part;
+        n -= part;
+    }
+    return 1;
+}
+#elif defined(__APPLE__)
+static int gs_os_entropy(uint8_t *p, size_t n) {
+    arc4random_buf(p, n);
+    return 1;
+}
+#else
+static int gs_os_entropy(uint8_t *p, size_t n) {
+    size_t done = 0;
+#if !defined(__ANDROID__) || !defined(__ANDROID_API__) || __ANDROID_API__ >= 28
+    /* getentropy waits until the kernel's generator is seeded. When it
+       fails (a kernel before Linux 3.17, or a sandbox that denies
+       getrandom) there is no fallback: early in boot /dev/urandom answers
+       before the generator is seeded (random(4)), and those bytes could
+       become a key or a nonce. */
+    while (done < n) {
+        size_t part = n - done > 256 ? 256 : n - done;
+        if (getentropy(p + done, part) != 0) return 0;
+        done += part;
+    }
+    return 1;
+#else
+    /* Bionic declares getentropy from API 28 on, and Android targets
+       before that see nothing to declare. An app starts long after boot,
+       when the generator behind /dev/urandom has been seeded. */
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f) return 0;
+    while (done < n) {
+        size_t got = fread(p + done, 1, n - done, f);
+        if (got == 0) break;
+        done += got;
+    }
+    fclose(f);
+    return done == n;
+#endif
+}
+#endif
+
+GS_API uint8_t gs_os_random_bytes(sl_u8 out) {
+    if (out.len <= 0) return 1;
+    return (uint8_t)gs_os_entropy(out.data, (size_t)out.len);
+}
+
+/* Entropy for seeding a PRNG: the OS's, as random_bytes takes it; if it
+   gives none, a splitmix64 mix of the clocks, the process id and an
+   address, which is not cryptographic. */
 static uint64_t gs_os_mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15u;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u;
@@ -804,15 +1027,8 @@ static uint64_t gs_os_mix64(uint64_t x) {
 }
 
 GS_API uint64_t gs_os_random_u64(void) {
-#ifndef _WIN32
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (f) {
-        uint64_t v = 0;
-        size_t n = fread(&v, 1, sizeof v, f);
-        fclose(f);
-        if (n == sizeof v) return v;
-    }
-#endif
+    uint64_t v = 0;
+    if (gs_os_entropy((uint8_t *)&v, sizeof v)) return v;
     /* Which call this is, counted atomically: workers calling at once each
        get a count of their own. */
 #ifdef _WIN32
@@ -1294,4 +1510,61 @@ GS_API int64_t gs_slice_pool_regrow(gs_rref nodes, void *tree, int64_t len, int6
     }
     gs_spc_release(&p, &s, idx, ol);
     return gs_slice_pool_place(nodes, tree, len, cnt, at);
+}
+
+/* slice_pool's trim: returns the complete pages inside every free span to
+   the OS (gs_discard_pages), which reads them back as zeros. `items` is the
+   pool's array viewed as bytes and `elem` its element size, so the span
+   (idx, cnt) covers bytes [idx * elem, (idx + cnt) * elem). Free spans never
+   touch, since a free merges with its neighbours, so each span is whole: a
+   page is kept only where it also holds a live element, at either end.
+
+   The walk visits each node once, so a tree whose children lead back to
+   nodes already seen is corrupt, as is a span outside the array; both abort
+   before anything is discarded past them. Pages are discarded below the
+   array's stack top only, so gs_trim_memory's commit mark is not moved.
+   0 means an OS request failed. */
+GS_API uint8_t gs_slice_pool_trim(gs_rref nodes, void *tree, sl_u8 items, int64_t elem,
+                                  const gs_loc *at) {
+    gs_spcpath p;
+    uintptr_t page = (uintptr_t)gs_page_size;
+    int64_t count, visits = 0, l = 0;
+    int ok = 1;
+    if (nodes.hdr->len == 0 || items.len <= 0 || elem <= 0 || page == 0) return 1;
+    count = items.len / elem;
+    GS_SPSTART(&p, tree, nodes, at);
+    p.h = GS_SPCHEAD(&p)->height;
+    if (GS_SPBADH(p.h)) gs_spc_corrupt(&p);
+    p.node[0] = GS_SPCHEAD(&p)->root;
+    p.pos[0] = 0;
+    if (p.h ? GS_SPBADIN(&p, p.node[0]) : GS_SPBADLEAF(&p, p.node[0])) gs_spc_corrupt(&p);
+    while (l >= 0) {
+        if (l == p.h) {
+            gs_spleaf *lf = GS_SPLEAF(&p, p.node[l]);
+            if (++visits >= *p.n) gs_spc_corrupt(&p);
+            for (int64_t k = 0; k < lf->n; k++) {
+                int64_t idx = lf->idx[k], cnt = lf->cnt[k];
+                if (idx < 0 || cnt <= 0 || idx > count || cnt > count - idx) gs_spc_corrupt(&p);
+                uintptr_t lo = (uintptr_t)items.data + (uintptr_t)(idx * elem);
+                uintptr_t hi = (uintptr_t)items.data + (uintptr_t)((idx + cnt) * elem);
+                uintptr_t start = (lo + page - 1) / page * page;
+                uintptr_t end = hi / page * page;
+                if (start < end && !gs_discard_pages(start, (size_t)(end - start))) ok = 0;
+            }
+            l--;
+            continue;
+        }
+        gs_spinner *in = GS_SPINNER(&p, p.node[l]);
+        if (p.pos[l] == 0 && ++visits >= *p.n) gs_spc_corrupt(&p);
+        if (p.pos[l] >= in->n) {
+            l--;
+            continue;
+        }
+        int64_t c = in->child[p.pos[l]++];
+        if (l + 1 < p.h ? GS_SPBADIN(&p, c) : GS_SPBADLEAF(&p, c)) gs_spc_corrupt(&p);
+        l++;
+        p.node[l] = c;
+        p.pos[l] = 0;
+    }
+    return (uint8_t)ok;
 }

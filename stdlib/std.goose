@@ -16,8 +16,9 @@ fn clamp<T>(x: T, lo: T, hi: T) -> T {
 }
 
 fn abs<T>(x: T) -> T { if x < 0 { return -x; } return x; }
-fn abs(x: f32) -> f32 { if x < 0.0 { return -x; } return x; }
-fn abs(x: f64) -> f64 { if x < 0.0 { return -x; } return x; }
+// libm's, which clear the sign bit: abs(-0.0) is 0.0, as IEEE 754 has it.
+extern fn abs(x: f32) -> f32 = "fabsf";
+extern fn abs(x: f64) -> f64 = "fabs";
 
 // Truncating remainder pairs with `/`. The product stays between a and
 // zero; divisor -1 has remainder zero even when its quotient cannot fit.
@@ -54,14 +55,18 @@ fn sign(x: f64) -> f64 {
     return 0.0;
 }
 
+// a + (b - a) * t, as HLSL does. When b - a overflows although a and b are
+// finite, the result is not finite.
 fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
 
-// The smallest power of two that is at least max(x, 1).
+// The smallest power of two that is at least max(x, 1), aborting past 2^62.
 fn next_pow2(x: i64) -> i64 {
-    var p = 1;
-    while p < x { p = p * 2; }
-    return p;
+    if x <= 1 { return 1; }
+    assert(x <= 1 << 62);
+    var v = (x - 1) as! u64;
+    v |= v >> 1; v |= v >> 2; v |= v >> 4; v |= v >> 8; v |= v >> 16; v |= v >> 32;
+    return (v + 1) as! i64;
 }
 
 // The bits set, and the leading / trailing zero bits, 64 for zero: the
@@ -69,6 +74,114 @@ fn next_pow2(x: i64) -> i64 {
 extern fn popcount(x: u64) -> i64 = "gs_popcount";
 extern fn clz(x: u64) -> i64 = "gs_clz";
 extern fn ctz(x: u64) -> i64 = "gs_ctz";
+
+// a * b in 128 bits: mul_hi is the high half (the runtime's, one
+// instruction where the C compiler has one), and mul_wide both halves from
+// one multiplication. Multi-precision arithmetic multiplies 64-bit limbs
+// with it.
+extern fn mul_hi(a: u64, b: u64) -> u64 = "gs_mul_hi";
+extern fn bits_detail::mul_wide(a: u64, b: u64, lo: u64&) -> u64 = "gs_mul_wide";
+fn mul_wide(a: u64, b: u64) -> u64, u64 {
+    var lo: u64 = 0;
+    let hi = bits_detail::mul_wide(a, b, lo);
+    return hi, lo;
+}
+
+// a + b + c with its carry out, and a - b - c with its borrow out, where
+// any nonzero carry or borrow c in counts as 1: the chains of
+// multi-precision addition and subtraction. Sum and carry are one call to
+// the runtime, so that the C compiler sees one addition with carry (adc,
+// adcs; no branch).
+extern fn bits_detail::add_carry(a: u64, b: u64, c: u64, k: u64&) -> u64 = "gs_add_carry";
+extern fn bits_detail::sub_borrow(a: u64, b: u64, c: u64, k: u64&) -> u64 = "gs_sub_borrow";
+fn add_carry(a: u64, b: u64, c: u64) -> u64, u64 {
+    var k: u64 = 0;
+    let s = bits_detail::add_carry(a, b, c, k);
+    return s, k;
+}
+fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64 {
+    var k: u64 = 0;
+    let d = bits_detail::sub_borrow(a, b, c, k);
+    return d, k;
+}
+
+// x's bits rotated by n, an integer of any type taken modulo the width: a
+// negative n turns the other way. Masking n first makes its conversion to
+// i64 exact at every count type. These and byte_swap are the runtime's, so
+// that each is one instruction where the C compiler has one.
+extern fn bits_detail::rotl32(x: u32, n: i64) -> u32 = "gs_rotl32";
+extern fn bits_detail::rotl64(x: u64, n: i64) -> u64 = "gs_rotl64";
+extern fn bits_detail::rotr32(x: u32, n: i64) -> u32 = "gs_rotr32";
+extern fn bits_detail::rotr64(x: u64, n: i64) -> u64 = "gs_rotr64";
+fn rotl<N>(x: u32, n: N) -> u32 { bits_detail::rotl32(x, (n & 31) as i64) }
+fn rotl<N>(x: u64, n: N) -> u64 { bits_detail::rotl64(x, (n & 63) as i64) }
+fn rotr<N>(x: u32, n: N) -> u32 { bits_detail::rotr32(x, (n & 31) as i64) }
+fn rotr<N>(x: u64, n: N) -> u64 { bits_detail::rotr64(x, (n & 63) as i64) }
+
+// x with its bytes in the opposite order.
+extern fn bits_detail::byte_swap16(x: u16) -> u16 = "gs_byte_swap16";
+extern fn bits_detail::byte_swap32(x: u32) -> u32 = "gs_byte_swap32";
+extern fn bits_detail::byte_swap64(x: u64) -> u64 = "gs_byte_swap64";
+fn byte_swap(x: u16) -> u16 { bits_detail::byte_swap16(x) }
+fn byte_swap(x: u32) -> u32 { bits_detail::byte_swap32(x) }
+fn byte_swap(x: u64) -> u64 { bits_detail::byte_swap64(x) }
+
+// Integers of any type. ilog2 is floor(log2(x)), -1 where there is none
+// (x <= 0); isqrt is floor(sqrt(x)) and aborts on a negative x.
+fn is_pow2<T>(x: T) -> bool { x > 0 && (x & (x - 1)) == 0 }
+fn ilog2<T>(x: T) -> i64 {
+    if x <= 0 { return -1; }
+    return 63 - clz(x as! u64);
+}
+fn isqrt<T>(x: T) -> T {
+    assert(x >= 0);
+    let v = x as! u64;
+    if v < 2 { return x; }
+    // Newton's steps from a power of two above the root fall to its floor.
+    var r: u64 = 1 << ((63 - clz(v)) / 2 + 1);
+    loop {
+        let next = (r + v / r) >> 1;
+        if next >= r { return r as! T; }
+        r = next;
+    }
+}
+
+// The greatest common divisor and least common multiple, never negative:
+// gcd(0, 0) == 0 and lcm(x, 0) == 0. They work on the magnitudes as u64,
+// so MIN is no special case, and assert that the result fits in T
+// (gcd(MIN, 0) and an lcm past MAX do not), as no wrapped value is either
+// one.
+fn gcd<T>(a: T, b: T) -> T { gcd_fit<T>(gcd_u64(gcd_magnitude(a), gcd_magnitude(b))) }
+fn lcm<T>(a: T, b: T) -> T {
+    let x = gcd_magnitude(a);
+    let y = gcd_magnitude(b);
+    if x == 0 || y == 0 { return 0; }
+    let q = x / gcd_u64(x, y);
+    assert(q <= 0xFFFFFFFFFFFFFFFF / y);
+    return gcd_fit<T>(q * y);
+}
+fn gcd_magnitude<T>(x: T) -> u64 {
+    if x < 0 { return 0 - (x as! u64); }
+    return x as! u64;
+}
+fn gcd_fit<T>(r: u64) -> T {
+    let t = r as! T;
+    assert(t >= 0 && t as! u64 == r);
+    return t;
+}
+// Stein's binary algorithm: shifts and subtractions in place of division.
+fn gcd_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return a | b; }
+    let shift = ctz(a | b);
+    var x = a >> ctz(a);
+    var y = b;
+    loop {
+        y = y >> ctz(y);
+        if x > y { swap(x, y); }
+        y -= x;
+        if y == 0 { return x << shift; }
+    }
+}
 
 // The values a and b refer to. `T&` of a reference type is that reference
 // (spec §3.8), so for two elements of an array of references this swaps
@@ -141,7 +254,7 @@ fn hash(s: u8[:]) -> u64 {
         var i = 0;
         while i < n - 8 {
             h = (h ^ hash_le64(s, i)) * 11400714819323198485;
-            h = (h << 29) | (h >> 35);
+            h = rotl(h, 29);
             i += 8;
         }
         w = hash_le64(s, n - 8);
@@ -166,15 +279,15 @@ fn hash_lanes(s: u8[:]) -> u64 {
     var i = 0;
     while i < n - 24 {
         h = (h ^ hash_le64(s, i)) * 11400714819323198485;
-        h = (h << 29) | (h >> 35);
+        h = rotl(h, 29);
         g = (g ^ hash_le64(s, i + 8)) * 11400714819323198485;
-        g = (g << 29) | (g >> 35);
+        g = rotl(g, 29);
         i += 16;
     }
-    h = h ^ ((g << 31) | (g >> 33));
+    h = h ^ rotl(g, 31);
     while i < n - 8 {
         h = (h ^ hash_le64(s, i)) * 11400714819323198485;
-        h = (h << 29) | (h >> 35);
+        h = rotl(h, 29);
         i += 8;
     }
     h = (h ^ hash_le64(s, n - 8)) * 11400714819323198485;
@@ -214,8 +327,40 @@ fn rand_int(r: rng&, n: i64) -> i64 {
     return (x % m) as i64;
 }
 
-// Uniform in [0, 1).
+// Uniform in [0, size), or [lo, lo + size), size > 0; the range has to fit
+// in i64. A size, not an end, so a range is never empty by an off-by-one.
+fn rand_range(r: rng&, size: i64) -> i64 { rand_int(r, size) }
+fn rand_range(r: rng&, lo: i64, size: i64) -> i64 {
+    assert(size > 0);
+    return lo + rand_int(r, size);
+}
+
+// Uniform in [0, 1): the top 53 (24) bits, scaled by 2^-53 (2^-24), so every
+// result is a multiple of that step and each is equally likely.
 fn rand_flt(r: rng&) -> f64 { (rand_u64(r) >> 11) * (1.0 / 9007199254740992.0) }
+fn rand_f32(r: rng&) -> f32 { (rand_u64(r) >> 40) * (1.0 / 16777216.0) }
+
+// std imports nothing, so it names the two libm functions rand_gaussian needs
+// itself, in a namespace of their own, apart from math's sqrt and log.
+extern fn rand_detail::sqrt(x: f64) -> f64 = "gs_sqrt";
+extern fn rand_detail::log(x: f64) -> f64 = "gs_log";
+
+// Gaussian: the standard normal distribution (mean 0, variance 1), by
+// Marsaglia's polar method. A point
+// drawn uniformly in the square is kept once it lands inside the unit circle
+// (about 79% of tries), and gives two independent draws. rng holds only
+// its seed, so the second is dropped, and a seed always gives the same
+// draws. Those are the same everywhere that libm's log agrees.
+fn rand_gaussian(r: rng&) -> f64 {
+    loop {
+        let u = 2.0 * rand_flt(r) - 1.0;
+        let v = 2.0 * rand_flt(r) - 1.0;
+        let s = u * u + v * v;
+        if s > 0.0 && s < 1.0 {
+            return u * rand_detail::sqrt(-2.0 * rand_detail::log(s) / s);
+        }
+    }
+}
 
 // Fisher-Yates.
 // The functions that move elements around store whole elements with `.=`,
@@ -242,16 +387,17 @@ fn swap_at<T>(xs: T[:], i: i64, j: i64) {
 }
 
 // F(x), last to first.
-fn each_rev<T, F>(xs: T[:]) {
+fn each_rev<T, F>(xs: const T[:]) {
     var i = xs.len;
     while i > 0 {
         i -= 1;
-        F(xs[i]);
+        F(&xs[i]);
     }
 }
 
 // F(chunk, i) over consecutive slices of n elements; the last may be short.
 fn each_chunk<T, F>(xs: T[:], n: i64) {
+    assert(n > 0);
     var i = 0;
     var k = 0;
     while i < xs.len {
@@ -268,77 +414,79 @@ fn find<T, F>(xs: T[:]) -> T? {
     return null;
 }
 
-fn find_index<T, F>(xs: T[:]) -> i64 {
-    for x, i in xs { if F(x) { return i; } }
+fn find_index<T, F>(xs: const T[:]) -> i64 {
+    for &x, i in xs { if F(x) { return i; } }
     return -1;
 }
 
 // The first i with xs[i] == v, -1 if none. (`index_of` is the builtin that
 // turns an element reference into its index.)
-fn position<T>(xs: T[:], v: T) -> i64 {
-    for x, i in xs { if x == v { return i; } }
+fn position<T>(xs: const T[:], v: T) -> i64 {
+    for &x, i in xs { if x == v { return i; } }
     return -1;
 }
 
-fn contains<T>(xs: T[:], v: T) -> bool { position(xs, v) >= 0 }
+// any rather than position(xs, v) >= 0, which would pass v on by value: a
+// non-fixed v, such as a string, is never copied implicitly (§4.1).
+fn contains<T>(xs: const T[:], v: T) -> bool { any(xs) { it == v } }
 
-fn any<T, F>(xs: T[:]) -> bool {
-    for x in xs { if F(x) { return true; } }
+fn any<T, F>(xs: const T[:]) -> bool {
+    for &x in xs { if F(x) { return true; } }
     return false;
 }
 
-fn all<T, F>(xs: T[:]) -> bool {
-    for x in xs { if !F(x) { return false; } }
+fn all<T, F>(xs: const T[:]) -> bool {
+    for &x in xs { if !F(x) { return false; } }
     return true;
 }
 
-fn count<T, F>(xs: T[:]) -> i64 {
+fn count<T, F>(xs: const T[:]) -> i64 {
     var n = 0;
-    for x in xs { if F(x) { n += 1; } }
+    for &x in xs { if F(x) { n += 1; } }
     return n;
 }
 
-fn min<T>(xs: T[:]) -> T {
+fn min<T>(xs: const T[:]) -> T {
     assert(xs.len > 0);
-    var m = xs[0];
-    for x in xs { if x < m { m = x; } }
-    return m;
+    var best .= xs[0];
+    for &x in xs { if x < best { best .= x; } }
+    return best;
 }
-fn min<T, F>(xs: T[:]) -> T {
+fn min<T, F>(xs: const T[:]) -> T {
     assert(xs.len > 0);
-    var m = xs[0];
-    for x in xs { if F(x, m) { m = x; } }
-    return m;
+    var best .= xs[0];
+    for &x in xs { if F(x, best) { best .= x; } }
+    return best;
 }
-fn max<T>(xs: T[:]) -> T {
+fn max<T>(xs: const T[:]) -> T {
     assert(xs.len > 0);
-    var m = xs[0];
-    for x in xs { if m < x { m = x; } }
-    return m;
+    var best .= xs[0];
+    for &x in xs { if best < x { best .= x; } }
+    return best;
 }
-fn max<T, F>(xs: T[:]) -> T {
+fn max<T, F>(xs: const T[:]) -> T {
     assert(xs.len > 0);
-    var m = xs[0];
-    for x in xs { if F(m, x) { m = x; } }
-    return m;
+    var best .= xs[0];
+    for &x in xs { if F(best, x) { best .= x; } }
+    return best;
 }
 
 // The index of the element with the smallest / largest key F(x); -1 if empty.
-fn min_by<T, F>(xs: T[:]) -> i64 {
+fn min_by<T, F>(xs: const T[:]) -> i64 {
     if xs.len == 0 { return -1; }
     var best = 0;
-    var bk = F(xs[0]);
-    for x, i in xs {
+    var bk = F(&xs[0]);
+    for &x, i in xs {
         let k = F(x);
         if k < bk { bk = k; best = i; }
     }
     return best;
 }
-fn max_by<T, F>(xs: T[:]) -> i64 {
+fn max_by<T, F>(xs: const T[:]) -> i64 {
     if xs.len == 0 { return -1; }
     var best = 0;
-    var bk = F(xs[0]);
-    for x, i in xs {
+    var bk = F(&xs[0]);
+    for &x, i in xs {
         let k = F(x);
         if bk < k { bk = k; best = i; }
     }
@@ -351,25 +499,29 @@ fn last<T>(xs: T[:]) -> T& {
 }
 
 // The first i with !F(xs[i]), where F holds on a prefix of xs.
-fn lower_bound<T, F>(xs: T[:]) -> i64 {
+fn lower_bound<T, F>(xs: const T[:]) -> i64 {
     var lo = 0;
     var hi = xs.len;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if F(xs[mid]) { lo = mid + 1; } else { hi = mid; }
+        if F(&xs[mid]) { lo = mid + 1; } else { hi = mid; }
     }
     return lo;
 }
 
-// xs sorted by <: the position of v (or where it would go), and whether it is there.
+// xs sorted by < (or by F(a, b), "a goes before b"): the position of v (or
+// where it would go), and whether it is there.
 fn binary_search<T>(xs: T[:], v: T) -> i64, bool {
+    return binary_search(xs, v) { a, b => a < b };
+}
+fn binary_search<T, F>(xs: T[:], v: T) -> i64, bool {
     var lo = 0;
     var hi = xs.len;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if xs[mid] < v { lo = mid + 1; } else { hi = mid; }
+        if F(xs[mid], v) { lo = mid + 1; } else { hi = mid; }
     }
-    return lo, lo < xs.len && xs[lo] == v;
+    return lo, lo < xs.len && !F(v, xs[lo]);
 }
 
 // The first / last occurrence of a subsequence, -1 if none.
@@ -477,28 +629,28 @@ fn find_pair(s: u8[:], a: const ByteSet&, d: i64, b: const ByteSet&) -> i64 {
 
 // ---- arrays: transforming ------------------------------------------------------
 
-fn map<T, F>(xs: T[:]) {
+fn map<T, F>(xs: const T[:]) {
     var out = [];
-    for x in xs { out.push(F(x)); }
+    for &x in xs { out.push(F(x)); }
     return out;
 }
 
-fn filter<T, F>(xs: T[:]) -> T[>..] {
+fn filter<T, F>(xs: const T[:]) -> T[>..] {
     var out: T[>..] = [];
-    for x in xs { if F(x) { out.push(copy(x)); } }
+    for &x in xs { if F(x) { out.push(copy(x)); } }
     return out;
 }
 
 // acc = F(acc, x) for each x, from the seed.
-fn fold<T, A, F>(xs: T[:], acc: A) -> A {
+fn fold<T, A, F>(xs: const T[:], acc: A) -> A {
     var a = acc;
-    for x in xs { a = F(a, x); }
+    for &x in xs { a = F(a, x); }
     return a;
 }
 
-fn sum<T>(xs: T[:]) -> T {
+fn sum<T>(xs: const T[:]) -> T {
     var s = default<T>();
-    for x in xs { s += x; }
+    for &x in xs { s += x; }
     return s;
 }
 
@@ -514,9 +666,16 @@ fn concat<T>(a: T[:], b: T[:]) -> T[>..] {
 fn fill<T>(xs: T[:], v: T) { for i in xs.len { xs[i] .= v; } }
 
 // Element by element, first to last; the lengths must agree.
-fn copy_into<T>(dst: T[:], src: T[:]) {
+// `dst.copy_from(src)` names the direction the call takes.
+fn copy_from<T>(dst: T[:], src: T[:]) {
     assert(dst.len == src.len);
     for i in dst.len { dst[i] .= src[i]; }
+}
+
+// The same copy under the old name. `dst.copy_into(src)` reads as a copy
+// out of dst, so a call warns. The arguments are unchanged: destination first.
+deprecated "use copy_from" fn copy_into<T>(dst: T[:], src: T[:]) {
+    copy_from(dst, src);
 }
 
 fn reverse<T>(xs: T[:]) {
@@ -719,8 +878,8 @@ fn sort<T, F>(xs: T[:]) {
 // form, and the merge leaves its own verdict in it for the next one.
 fn sort_merge<T, F>(l: T[:], r: T[:], d: T[:], chaotic: bool&) {
     if !F(r[0], l[l.len - 1]) {
-        copy_into(d[..l.len], l);
-        copy_into(d[l.len..], r);
+        copy_from(d[..l.len], l);
+        copy_from(d[l.len..], r);
         return;
     }
     var a = 0;
@@ -755,9 +914,9 @@ fn sort_merge<T, F>(l: T[:], r: T[:], d: T[:], chaotic: bool&) {
     }
     chaotic = switches * 4 > k;
     if a < l.len {
-        copy_into(d[k..], l[a..]);
+        copy_from(d[k..], l[a..]);
     } else {
-        copy_into(d[k..], r[b..]);
+        copy_from(d[k..], r[b..]);
     }
 }
 
@@ -815,7 +974,7 @@ fn stable_sort<T, F>(xs: T[:]) {
                 end = ends[i + 1];
                 sort_merge(src[start..mid], src[mid..end], dst[start..end], chaotic) { a, b => F(a, b) };
             } else {
-                copy_into(dst[start..end], src[start..end]);
+                copy_from(dst[start..end], src[start..end]);
             }
             ends[w] = end;
             w += 1;
@@ -998,8 +1157,9 @@ fn make_heap<A, F>(xs: A&) {
 // appended to `out`, any u8 array that grows (u8[>..], or a limited u8[..k]).
 // Base ten is the builtin text of the integer, the runtime's digit loop
 // writing straight into `out`; other bases divide by the `base` parameter,
-// a real division per digit.
-fn format_uint<B>(out: B&, v: u64, base: i64, width: i64, padc: u8) {
+// a real division per digit. A base outside 2..36 is a contract violation.
+fn format_uint<B>(out: B&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ') {
+    if base < 2 || base > 36 { abort("format_uint: base out of range"); }
     if base == 10 {
         if width > 1 {
             var n = 1;
@@ -1028,7 +1188,7 @@ fn format_uint<B>(out: B&, v: u64, base: i64, width: i64, padc: u8) {
         digits.push(c);
         x = x / b;
     }
-    var padn = width - digits.len;
+    var padn = if width > digits.len { width - digits.len } else { 0 };
     while padn > 0 {
         out.push(padc);
         padn -= 1;
@@ -1037,11 +1197,13 @@ fn format_uint<B>(out: B&, v: u64, base: i64, width: i64, padc: u8) {
 }
 
 // The sign goes in front of any padding: -0042. The magnitude is taken in
-// unsigned arithmetic, which holds i64.min's.
-fn format_int<B>(out: B&, v: i64, base: i64, width: i64, padc: u8) {
+// unsigned arithmetic, which holds i64.min's. A base outside 2..36 is a
+// contract violation.
+fn format_int<B>(out: B&, v: i64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ') {
+    if base < 2 || base > 36 { abort("format_int: base out of range"); }
     if v < 0 {
         out.push('-');
-        format_uint(out, 0 - v as! u64, base, width - 1, padc);
+        format_uint(out, 0 - v as! u64, base, if width > 0 { width - 1 } else { 0 }, padc);
     } else {
         format_uint(out, v as u64, base, width, padc);
     }
@@ -1050,9 +1212,10 @@ fn format_int<B>(out: B&, v: i64, base: i64, width: i64, padc: u8) {
 // ULEB128 (§3.6), the encoding an image's framing prefix uses
 // (docs/design/serialization.md): what to_bytes writes in front of an
 // array's bytes, so that a reader of a stream or a file can size its read
-// before it has the whole image.
-fn format_uleb(out: u8[>..]&, v: i64) {
-    var x = v as u64;
+// before it has the whole image. A negative v goes out as its 64 bits, ten
+// bytes (`as!`, since that conversion changes the value on purpose).
+fn format_uleb<B>(out: B&, v: i64) {
+    var x = v as! u64;
     loop {
         let b = (x & 0x7f) as u8;
         x >>= 7;
@@ -1062,7 +1225,10 @@ fn format_uleb(out: u8[>..]&, v: i64) {
 }
 
 // The ULEB128 at the front of s: its value and its byte count, or 0, 0 when
-// the bytes do not hold one (unterminated, or past the 64-bit range).
+// the bytes do not hold one (unterminated, past the 64-bit range, or longer
+// than the shortest encoding, which is the only one §3.6 and from_bytes
+// accept). Bit 63 comes back as the sign, as format_uleb wrote it (`as!`
+// again).
 fn parse_uleb(s: u8[:]) -> i64, i64 {
     var v = 0 as u64;
     var shift = 0;
@@ -1072,7 +1238,10 @@ fn parse_uleb(s: u8[:]) -> i64, i64 {
         if shift > 63 || (shift == 63 && (b & 0x7e) != 0) { return 0, 0; }
         v |= (b & 0x7f) as u64 << shift;
         i++;
-        if b < 0x80 { return v as i64, i; }
+        if b < 0x80 {
+            if b == 0 && shift > 0 { return 0, 0; }
+            return v as! i64, i;
+        }
         shift += 7;
     }
     return 0, 0;
@@ -1080,13 +1249,14 @@ fn parse_uleb(s: u8[:]) -> i64, i64 {
 
 // v with a fixed number of decimals, its exact value rounded half up;
 // infinities and NaN in their text form (§3.7).
-fn format_flt(out: u8[>..]&, v: f64, decimals: i64) {
+fn format_flt<B>(out: B&, v: f64, decimals: i64) {
     if v != v || v - v != 0.0 {
         format(out, v);
         return;
     }
     var x = v;
-    if x < 0.0 {
+    // The sign bit rather than x < 0.0: -0.0 writes its sign, as printf does.
+    if (float_text::bits_of(x) >> 63) != 0 {
         out.push('-');
         x = -x;
     }
@@ -1121,7 +1291,7 @@ fn format_flt(out: u8[>..]&, v: f64, decimals: i64) {
 // m * 5^-e / 10^-e otherwise, so the product, worked out in limbs of nine
 // digits, holds every digit of x: up to 309 before the point and 767
 // significant ones after it.
-fn format_flt_exact(out: u8[>..]&, x: f64, d: i64) {
+fn format_flt_exact<B>(out: B&, x: f64, d: i64) {
     let b = float_text::bits_of(x);
     let be = ((b >> 52) & 0x7FF) as i64;
     var m = b & 0xFFFFFFFFFFFFF;
@@ -1221,8 +1391,10 @@ fn parse_digit(c: u8, base: i64) -> i64 {
     return d;
 }
 
-// An optionally signed whole-string integer; false on anything else, including a value outside i64.
+// An optionally signed whole-string integer; false on anything else,
+// including a value outside i64 or a base outside 2..36.
 fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool {
+    if base < 2 || base > 36 { return 0, false; }
     var i = 0;
     var neg = false;
     if s.len > 0 && (s[0] == '-' || s[0] == '+') {
@@ -1251,13 +1423,12 @@ fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool {
 }
 
 // A whole-string integer with an optional '+'; false on anything else,
-// including '-' and a value outside u64.
+// including '-' or a value outside u64, or a base outside 2..36.
 fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool {
+    if base < 2 || base > 36 { return 0, false; }
     var i = 0;
     if s.len > 0 && s[0] == '+' { i = 1; }
     if i >= s.len { return 0, false; }
-    // `base` converts only once a digit is below it, so a base below 1
-    // fails as parse_int's does rather than converting out of range.
     let max: u64 = 18446744073709551615;
     var v: u64 = 0;
     while i < s.len {
@@ -1272,14 +1443,25 @@ fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool {
     return v, true;
 }
 
-// A decimal float with optional sign, fraction and exponent, correctly
-// rounded; false otherwise.
+// A decimal float with optional sign, fraction and exponent, or the inf,
+// -inf and nan that print writes; correctly rounded, false otherwise.
 fn parse_flt(s: u8[:]) -> f64, bool {
     var i = 0;
     var neg = false;
     if s.len > 0 && (s[0] == '-' || s[0] == '+') {
         neg = s[0] == '-';
         i = 1;
+    }
+    // The non-finite spellings print and format write: inf and -inf, and
+    // nan, which they never write negative.
+    if i < s.len {
+        let rest = s[i..];
+        if rest == "inf" {
+            return if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }, true;
+        }
+        if i == 0 && rest == "nan" {
+            return 0.0 / 0.0, true;
+        }
     }
     // The significant digits as one integer, with the decimal exponent
     // adjusted for the digits after the point, so the value is
@@ -1369,7 +1551,9 @@ fn compare(a: u8[:], b: u8[:]) -> i64 {
     return 0;
 }
 
-fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0b' || c == '\x0c'
+}
 
 // ASCII character classes, as C's <ctype.h> has them in the C locale: no
 // byte from 0x80 up is in any of them. They are declared into a namespace
@@ -1538,10 +1722,57 @@ fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:]) {
     out.append(s[start..]);
 }
 
-// F(codepoint) for each UTF-8 sequence. Malformed bytes yield 0xFFFD, one
-// for each maximal subpart, as Unicode (§3.9) and the WHATWG decoder count
-// them: a lead byte and the continuation bytes that fit it, up to the first
-// that does not, which then starts the next sequence.
+// The non-ASCII part of the decoder, shared by both entry points. Work
+// at a byte offset in the original slice, so iteration needs no new
+// slice or empty-input test for every code point.
+inline fn utf8_detail::decode_nonascii(s: u8[:], i: i64, b: i64) -> i64, i64 {
+    // The length the lead byte announces, its payload bits, and the range
+    // of its second byte, which rules out overlong forms, surrogates and
+    // code points past 0x10FFFF (Unicode Table 3-7). A byte that cannot lead
+    // has n = 0 and is malformed alone.
+    var n = 0;
+    var cp = 0;
+    var lo = 0x80;
+    var hi = 0xBF;
+    if b >= 0xC2 && b <= 0xDF {
+        n = 2;
+        cp = b & 0x1F;
+    } else if b >= 0xE0 && b <= 0xEF {
+        n = 3;
+        cp = b & 0x0F;
+        if b == 0xE0 { lo = 0xA0; } else if b == 0xED { hi = 0x9F; }
+    } else if b >= 0xF0 && b <= 0xF4 {
+        n = 4;
+        cp = b & 0x07;
+        if b == 0xF0 { lo = 0x90; } else if b == 0xF4 { hi = 0x8F; }
+    }
+    var k = 1;
+    while k < n && i + k < s.len {
+        let c = s[i + k] as i64;
+        if c < lo || c > hi { break; }
+        cp = (cp << 6) | (c & 0x3F);
+        lo = 0x80;
+        hi = 0xBF;
+        k += 1;
+    }
+    if k == n { return cp, k; }
+    return 0xFFFD, k;
+}
+
+// The first UTF-8 code point and its byte count; 0, 0 on empty input.
+// Malformed bytes yield 0xFFFD, one for each maximal subpart, as Unicode
+// (§3.9) and the WHATWG decoder count them: a lead byte and the continuation
+// bytes that fit it, up to the first that does not.
+inline fn decode_utf8(s: u8[:]) -> i64, i64 {
+    if s.len == 0 { return 0, 0; }
+    let b = s[0] as i64;
+    if b < 0x80 { return b, 1; }
+    let cp, n = utf8_detail::decode_nonascii(s, 0, b);
+    return cp, n;
+}
+
+// F(codepoint) for each UTF-8 sequence. Keep the ASCII fast path in the
+// loop and use the same non-ASCII decoder as decode_utf8.
 fn each_utf8<F>(s: u8[:]) {
     var i = 0;
     while i < s.len {
@@ -1551,37 +1782,9 @@ fn each_utf8<F>(s: u8[:]) {
             i += 1;
             continue;
         }
-        // The length the lead byte announces, its payload bits, and the
-        // range of its second byte, which rules out overlong forms,
-        // surrogates and code points past 0x10FFFF (Unicode Table 3-7). A
-        // byte that cannot lead has n = 0 and is malformed alone.
-        var n = 0;
-        var cp = 0;
-        var lo = 0x80;
-        var hi = 0xBF;
-        if b >= 0xC2 && b <= 0xDF {
-            n = 2;
-            cp = b & 0x1F;
-        } else if b >= 0xE0 && b <= 0xEF {
-            n = 3;
-            cp = b & 0x0F;
-            if b == 0xE0 { lo = 0xA0; } else if b == 0xED { hi = 0x9F; }
-        } else if b >= 0xF0 && b <= 0xF4 {
-            n = 4;
-            cp = b & 0x07;
-            if b == 0xF0 { lo = 0x90; } else if b == 0xF4 { hi = 0x8F; }
-        }
-        var k = 1;
-        while k < n && i + k < s.len {
-            let c = s[i + k] as i64;
-            if c < lo || c > hi { break; }
-            cp = (cp << 6) | (c & 0x3F);
-            lo = 0x80;
-            hi = 0xBF;
-            k += 1;
-        }
-        if k == n { F(cp); } else { F(0xFFFD); }
-        i += k;
+        let cp, n = utf8_detail::decode_nonascii(s, i, b);
+        F(cp);
+        i += n;
     }
 }
 
@@ -1790,6 +1993,12 @@ fn float_text::eisel_lemire(mant: u64, exp10: i64) -> f64, bool {
 // of two, and its inverse.
 extern fn float_text::frexp(x: f64, e: i32&) -> f64;
 extern fn float_text::ldexp(x: f64, e: i32) -> f64;
+
+// The digits of the shortest form of x, finite and not zero, by magnitude:
+// the runtime's own, what print writes, into out, which holds at least 17.
+// Their count, and in `point` the power of ten they are a fraction of:
+// 0.d1 d2 ... dn * 10^point.
+extern fn float_text::shortest_digits(x: f64, out: u8[:], point: i64&) -> i64 = "gs_f64_digits";
 
 // The double nearest to D * 10^e10, D the decimal digits text[from..to]
 // (a point among them is passed over), given an estimate v within a few

@@ -14,12 +14,13 @@ inline void CatOne(string &s, bool v)          { s += v ? "true" : "false"; }
 // overloads leaves it ambiguous on one platform or the other.
 template<typename T> requires (is_integral_v<T> && !is_same_v<T, char> && !is_same_v<T, bool>)
 void CatOne(string &s, T v)                    { s += to_string(v); }
-inline void CatOne(string &s, double v) {
+template<typename T> requires is_floating_point_v<T>
+inline void CatFloat(string &s, T v) {
     // The spellings Goose programs print (§3.7), whatever the C library's.
     if (v != v) { s += "nan"; return; }
     if (std::isinf(v)) { s += v > 0 ? "inf" : "-inf"; return; }
-    // The runtime's text (gs_fmt_f64): the fewest significant digits that
-    // read back as v and the nearest of those, which to_chars finds as well,
+    // The runtime's text (gs_fmt_f64 / gs_fmt_f32): the fewest significant digits
+    // that read back as v and the nearest of those, which to_chars finds as well,
     // laid out as %g lays them out at a precision of max(15, digits): in
     // exponent form below 1e-4 or from that power of ten up, else
     // positionally, with .0 on a whole number.
@@ -43,6 +44,7 @@ inline void CatOne(string &s, double v) {
     s += '.';
     s += n > x + 1 ? dig.substr(x + 1) : "0";
 }
+inline void CatOne(string &s, double v) { CatFloat(s, v); }
 
 template<typename... Ts> void Append(string &s, const Ts &...args) {
     (CatOne(s, args), ...);
@@ -52,6 +54,25 @@ template<typename... Ts> string cat(const Ts &...args) {
     string s;
     Append(s, args...);
     return s;
+}
+
+// The well-formed UTF-8 sequence at p, of the bytes before e, where they
+// make one: shortest form, no surrogate, nothing past U+10FFFF. Empty for a
+// byte that begins none.
+inline string_view Utf8CharAt(const char *p, const char *e) {
+    if (p >= e || !*p) return {};
+    auto c = (uint8_t)*p;
+    if (c < 0x80) return string_view(p, 1);
+    size_t len = c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+    if (!len || (size_t)(e - p) < len) return {};
+    // The second byte's range is narrower after E0 and F0 (overlong forms),
+    // ED (surrogates) and F4 (past U+10FFFF).
+    auto lo = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80;
+    auto hi = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+    if ((uint8_t)p[1] < lo || (uint8_t)p[1] > hi) return {};
+    for (size_t i = 2; i < len; i++)
+        if (((uint8_t)p[i] & 0xC0) != 0x80) return {};
+    return string_view(p, len);
 }
 
 // Where a diagnostic is: a file of the program (an index in Ast::sources), the
@@ -79,24 +100,33 @@ struct Diagnostic {
 
 // The text the terminal shows for d: `file:line: error: message` (the message
 // alone where it has no file), the source line it is on where the file's
-// text is given, under that a caret at its column where asked, and each
-// related line indented after.
-inline string RenderDiagnostic(const Diagnostic &d, string_view filename, string_view source,
-                               bool caret) {
+// text is given, under that a caret at its column, extended with `~` to its
+// end where that is on the same line, and each related line indented after.
+// The caret's indent has a byte per source byte, tabs kept, which is how
+// the editor extension reads its column back.
+inline string RenderDiagnostic(const Diagnostic &d, string_view filename, string_view source) {
     string s;
     auto &w = d.where;
     if (!filename.empty()) Append(s, filename, ":", w.line, ": ");
     Append(s, d.warning ? "warning: " : "error: ", d.message);
     if (!filename.empty() && w.line > 0 && source.data()) {
         auto p = source.data(), e = p + source.size();
-        for (auto ln = 1; p < e && ln < w.line; p++) if (*p == '\n') ln++;
-        auto end = p;
-        while (end < e && *end != '\n' && *end != '\r') end++;
-        Append(s, "\n", string_view(p, (size_t)(end - p)));
-        if (caret && w.col > 0 && w.col - 1 <= end - p) {
-            s += '\n';
-            for (auto q = p; q < p + w.col - 1; q++) s += *q == '\t' ? '\t' : ' ';
-            s += '^';
+        auto ln = 1;
+        for (; p < e && ln < w.line; p++) if (*p == '\n') ln++;
+        if (ln == w.line) {
+            auto end = p;
+            while (end < e && *end != '\n' && *end != '\r') end++;
+            Append(s, "\n", string_view(p, (size_t)(end - p)));
+            if (w.col > 0 && w.col - 1 <= end - p) {
+                s += '\n';
+                for (auto q = p; q < p + w.col - 1; q++) s += *q == '\t' ? '\t' : ' ';
+                s += '^';
+                if (w.endline == w.line && w.endcol > w.col + 1) {
+                    auto rend = p + std::min<ptrdiff_t>(w.endcol - 1, end - p);
+                    for (auto q = p + w.col; q < rend; q++)
+                        if ((*q & 0xC0) != 0x80) s += '~';
+                }
+            }
         }
     }
     for (auto &r : d.related) Append(s, "\n  ", r.message);
@@ -122,7 +152,8 @@ inline string ColorDiagnostics(string_view text) {
         for (auto k : { string_view("error: "), string_view("warning: ") }) {
             auto p = line.find(k);
             // At the start, or after the place's `: `.
-            if (p != string_view::npos && (p == 0 || line.substr(p - 2, 2) == ": ") && p < at) {
+            if (p != string_view::npos && (p == 0 || (p >= 2 && line.substr(p - 2, 2) == ": ")) &&
+                p < at) {
                 at = p;
                 kind = k;
             }

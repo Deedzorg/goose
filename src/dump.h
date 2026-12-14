@@ -4,7 +4,13 @@
 
 namespace goose {
 
-inline void Indent(string &s, int ind) { s.append((size_t)ind * 4, ' '); }
+// Four spaces per level, up to the formatter's 256-column display cap (#250):
+// a dump of deeply nested source otherwise writes O(depth^2) spaces, and the
+// formatter's self-check dumps both its input and its output.
+constexpr int DUMPINDENTMAX = 256 / 4;
+inline void Indent(string &s, int ind) {
+    s.append((size_t)min(ind, DUMPINDENTMAX) * 4, ' ');
+}
 inline void NL(string &s, int ind) { s += '\n'; Indent(s, ind); }
 
 inline void EscapeString(string &s, string_view v, char quote) {
@@ -59,11 +65,13 @@ inline void TypeExpr::Dump(string &s, size_t limit) const {
             if (IsRefOrSlice(p)) return true;
         return false;
     };
+    // `linear` binds as `const` does, and is written before it.
+    if (lq) s += "linear ";
     if (cq) s += "const ";
     auto SubDump = [&](const TypeExpr *inner) {
         // An index type takes no postfix of its own: `(u32 in a)[>..]`.
-        auto parens = inner->kind == TY_FN || inner->cq || inner->ix ||
-                      (cq && chainhasrs(inner));
+        auto parens = inner->kind == TY_FN || inner->cq || inner->lq || inner->ix ||
+                      ((cq || lq) && chainhasrs(inner));
         if (parens) s += "(";
         inner->Dump(s, limit);
         if (parens) s += ")";
@@ -182,7 +190,7 @@ inline bool EndsInBlock(const Node *n) {
     if (auto b = Is<Block>(n); b && MultiAssignOf(b)) return false;
     if (Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<EarlyBlock>(n) || Is<While>(n) ||
         Is<LoopExpr>(n) || Is<ForLoop>(n) || Is<FnDecl>(n) || Is<Block>(n) ||
-        Is<InlineBlock>(n) || Is<ConstFor>(n)) return true;
+        Is<InlineBlock>(n) || Is<ConstFor>(n) || Is<ConstIf>(n)) return true;
     if (auto c = Is<Call>(n)) return c->trailing != nullptr;
     // As Defer::Dump writes it: the block form, or its one statement.
     if (auto d = Is<Defer>(n))
@@ -214,7 +222,7 @@ inline const Node *Written(const Node *n) {
 inline void DumpOperand(string &s, const Node *n, int ind, bool postfix = false) {
     n = Written(n);
     auto parens = EndsInBlock(n) || Is<StructLit>(n) ||
-                  Is<Return>(n) || Is<Break>(n) || Is<Continue>(n) ||
+                  Is<Return>(n) || Is<Break>(n) || Is<Continue>(n) || Is<Yield>(n) ||
                   (postfix && (Is<Unary>(n) || Is<IntLit>(n) || Is<FltLit>(n)));
     if (parens) s += "(";
     n->Dump(s, ind);
@@ -266,6 +274,28 @@ inline void BoolLit::Dump(string &s, int) const { s += val ? "true" : "false"; }
 inline void StrLit::Dump(string &s, int) const { EscapeString(s, val, '"'); }
 inline void Ident::Dump(string &s, int) const { s += name; }
 
+// Dumps an expression immediately followed by `,` (a match arm, or a non-final
+// list element): `return` would read the comma as another return value, and a
+// valueless `break` or `return` gets a block.
+inline void DumpBeforeComma(const Node *n, string &s, int ind) {
+    auto brk = Is<Break>(n);
+    auto ret = Is<Return>(n);
+    if ((brk && !brk->val) || (ret && ret->vals.empty() && ret->from.empty())) {
+        s += "{";
+        NL(s, ind + 1);
+        n->Dump(s, ind + 1);
+        s += ";";
+        NL(s, ind);
+        s += "}";
+    } else if (ret) {
+        s += "(";
+        n->Dump(s, ind);
+        s += ")";
+    } else {
+        n->Dump(s, ind);
+    }
+}
+
 inline void ArrayLit::Dump(string &s, int ind) const {
     s += "[";
     if (capexpr) {
@@ -281,7 +311,8 @@ inline void ArrayLit::Dump(string &s, int ind) const {
     } else {
         for (size_t i = 0; i < elems.size(); i++) {
             if (i) s += ", ";
-            elems[i]->Dump(s, ind);
+            if (i + 1 < elems.size()) DumpBeforeComma(elems[i], s, ind);
+            else elems[i]->Dump(s, ind);
         }
     }
     s += "]";
@@ -293,13 +324,16 @@ inline void StructLit::Dump(string &s, int ind) const {
     for (size_t i = 0; i < inits.size(); i++) {
         if (i) s += ", ";
         if (!inits[i].name.empty()) Append(s, inits[i].name, ": ");
-        inits[i].val->Dump(s, ind);
+        if (i + 1 < inits.size() || defaultall) DumpBeforeComma(inits[i].val, s, ind);
+        else inits[i].val->Dump(s, ind);
     }
     if (defaultall) s += inits.empty() ? ".." : ", ..";
     s += inits.empty() && !defaultall ? "}" : " }";
 }
 
 inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind);
+inline void DumpFragments(string &s, int ind, const Block *body, bool armfragments,
+                          const vector<MatchArm> &arms, const vector<FieldInit> &inits);
 
 inline void ConstFor::Dump(string &s, int ind) const {
     s += "const for <";
@@ -324,6 +358,13 @@ inline void ConstFor::Dump(string &s, int ind) const {
         s += ">";
     }
     s += " ";
+    DumpFragments(s, ind, body, armfragments, arms, inits);
+}
+
+// An expansion's fragments: a statement block, or a brace-delimited list of
+// arms or of initializer entries.
+inline void DumpFragments(string &s, int ind, const Block *body, bool armfragments,
+                          const vector<MatchArm> &arms, const vector<FieldInit> &inits) {
     if (body) body->Dump(s, ind);
     else if (armfragments) {
         s += "{";
@@ -334,11 +375,45 @@ inline void ConstFor::Dump(string &s, int ind) const {
         for (auto &fi : inits) {
             NL(s, ind + 1);
             if (!fi.name.empty()) Append(s, fi.name, ": ");
-            fi.val->Dump(s, ind + 1);
+            DumpBeforeComma(fi.val, s, ind + 1);
             s += ",";
         }
         NL(s, ind);
         s += "}";
+    }
+}
+
+inline void ConstAssert::Dump(string &s, int ind) const {
+    s += "const assert ";
+    DumpOperand(s, cond, ind);
+    s += ", ";
+    msg->Dump(s, ind);
+}
+
+inline void ConstQuery::Dump(string &s, int) const {
+    if (query == Q_SAME) {
+        s += "same<";
+        types[0]->Dump(s);
+        s += ", ";
+        types[1]->Dump(s);
+    } else if (query == Q_HOLDS_LINEAR) {
+        s += "holds_linear<";
+        types[0]->Dump(s);
+    } else {
+        Append(s, "has_default<", name);
+    }
+    s += ">";
+}
+
+inline void ConstIf::Dump(string &s, int ind) const {
+    for (auto &br : branches) {
+        if (&br != &branches[0]) s += " else ";
+        if (br.cond) {
+            s += "const if ";
+            DumpOperand(s, br.cond, ind);
+            s += " ";
+        }
+        DumpFragments(s, ind, br.body, armfragments, br.arms, br.inits);
     }
 }
 
@@ -362,7 +437,8 @@ inline void Binary::Dump(string &s, int ind) const {
 }
 
 inline void Dot::Dump(string &s, int ind) const {
-    DumpOperand(s, obj, ind, true);
+    if (enumtype) enumtype->Dump(s);
+    else DumpOperand(s, obj, ind, true);
     Append(s, ".", name);
 }
 
@@ -377,12 +453,15 @@ inline void Call::Dump(string &s, int ind) const {
         s += ">";
     }
     s += "(";
-    auto first = true;
+    vector<Node *> shown;
     for (size_t i = 0; i < args.size(); i++) {
         if (dumpwritten && IsDefaultArg(i)) continue;
-        if (!first) s += ", ";
-        first = false;
-        args[i]->Dump(s, ind);
+        shown.push_back(args[i]);
+    }
+    for (size_t i = 0; i < shown.size(); i++) {
+        if (i) s += ", ";
+        if (i + 1 < shown.size()) DumpBeforeComma(shown[i], s, ind);
+        else shown[i]->Dump(s, ind);
     }
     s += ")";
     if (trailing) {
@@ -447,7 +526,8 @@ inline void IfExpr::Dump(string &s, int ind) const {
 }
 
 // A match's arms, each on a line of its own at ind + 1, then the closing
-// brace's line at ind: `pattern => expr,`, or a `const for` of arms.
+// brace's line at ind: `pattern => expr,`, or a `const for` or `const if`
+// of arms.
 inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
     for (auto &arm : arms) {
         NL(s, ind + 1);
@@ -467,25 +547,7 @@ inline void DumpArms(string &s, const vector<MatchArm> &arms, int ind) {
         }
         if (!arm.pat.binder.empty()) Append(s, arm.pat.byref ? " &" : " ", arm.pat.binder);
         s += " => ";
-        // The arm's comma would read as a return value or as a break's value.
-        // A valueless one has no parenthesized form, so it gets the block a
-        // reparse then dumps the same way.
-        auto brk = Is<Break>(arm.body);
-        auto ret = Is<Return>(arm.body);
-        if ((brk && !brk->val) || (ret && ret->vals.empty() && ret->from.empty())) {
-            s += "{";
-            NL(s, ind + 2);
-            arm.body->Dump(s, ind + 2);
-            s += ";";
-            NL(s, ind + 1);
-            s += "}";
-        } else if (ret) {
-            s += "(";
-            arm.body->Dump(s, ind + 1);
-            s += ")";
-        } else {
-            arm.body->Dump(s, ind + 1);
-        }
+        DumpBeforeComma(arm.body, s, ind + 1);
         s += ",";
     }
     NL(s, ind);
@@ -561,6 +623,36 @@ inline void Break::Dump(string &s, int ind) const {
 }
 
 inline void Continue::Dump(string &s, int) const { s += "continue"; }
+
+// Whether a conversion stands in a yield's value outside every bracket of it,
+// where it would read back as the yield's own `as` (Parser::ParseYield).
+inline bool BareAs(const Node *n) {
+    n = Written(n);
+    if (Is<AsCast>(n)) return true;
+    if (auto b = Is<Binary>(n)) return BareAs(b->left) || BareAs(b->right);
+    if (auto u = Is<Unary>(n)) return BareAs(u->child);
+    if (auto d = Is<Dot>(n)) return BareAs(d->obj);
+    if (auto ix = Is<Index>(n)) return BareAs(ix->obj);
+    if (auto se = Is<SliceExpr>(n)) return BareAs(se->obj);
+    if (auto c = Is<Call>(n)) return BareAs(c->callee);
+    return false;
+}
+
+inline void Yield::Dump(string &s, int ind) const {
+    s += "yield";
+    if (val) {
+        s += " ";
+        auto parens = BareAs(val) || Is<Yield>(val);
+        if (parens) s += "(";
+        val->Dump(s, ind);
+        if (parens) s += ")";
+    }
+    if (!hasas) return;
+    s += " as ";
+    if (as.size() != 1) s += "(";
+    for (size_t i = 0; i < as.size(); i++) Append(s, i ? ", " : "", as[i].first);
+    if (as.size() != 1) s += ")";
+}
 
 // The statement form where the body is one statement (a block of its own
 // stays the block form), the block form otherwise; both parse back to the
@@ -650,6 +742,13 @@ inline void DumpFields(string &s, const vector<Field> &fields, int ind) {
 }
 
 inline void FnDecl::Dump(string &s, int ind) const {
+    if (sf->isdeprecated) {
+        s += "deprecated ";
+        if (!sf->deprecatemsg.empty()) {
+            EscapeString(s, sf->deprecatemsg, '"');
+            s += " ";
+        }
+    }
     if (sf->isexport) {
         s += "export ";
         if (sf->cname != sf->name) { EscapeString(s, sf->cname, '"'); s += " "; }
@@ -659,12 +758,14 @@ inline void FnDecl::Dump(string &s, int ind) const {
         // Ast::Dump prints around the run of them.
         if (sf->dylib.empty()) s += "extern ";
     }
+    if (sf->trusted) s += "trusted ";
     // A nested function takes its enclosing function's checkfree.
     if (sf->checkfree && !(sf->isnested && sf->outer && sf->outer->checkfree))
         s += "checkfree ";
     if (sf->issimd) s += "simd ";
     if (sf->isinline) s += "inline ";
     if (sf->isrec) s += "recursive ";
+    if (sf->iscoro) s += "coro ";
     s += sf->isthread ? "thread_fn " : "fn ";
     s += sf->isnested ? sf->name : sf->qname;   // See VarDecl::Dump.
     DumpGenerics(s, sf->generics);
@@ -686,6 +787,14 @@ inline void FnDecl::Dump(string &s, int ind) const {
             if (i) s += ", ";
             sf->rets[i]->Dump(s);
         }
+    }
+    if (sf->yieldtype) {
+        s += " yield ";
+        sf->yieldtype->Dump(s);
+    }
+    if (sf->resumetype) {
+        s += " resume ";
+        sf->resumetype->Dump(s);
     }
     if (sf->isextern) {
         if (sf->cname != sf->name) { s += " = "; EscapeString(s, sf->cname, '"'); }
