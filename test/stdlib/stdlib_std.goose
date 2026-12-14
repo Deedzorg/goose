@@ -6,9 +6,15 @@ import std;
 fn scalars() {
     print(min(3, 7), " ", max(3, 7), " ", clamp(15, 0, 10), " ", clamp(-2, 0, 10));   // 3 7 10 0
     print(abs(-4), " ", abs(-2.5), " ", abs(1.5));                                     // 4 2.5 1.5
+    let nz: f64 = -0.0;
+    let nzf: f32 = -0.0;
+    print(abs(nz), " ", abs(nzf), " ", 1.0 / abs(nz), " ", 1.0 / abs(nzf));              // 0.0 0.0 inf inf
     print(sign(-9), " ", sign(0), " ", sign(4), " ", sign(-0.5), " ", sign(2.0));        // -1 0 1 -1.0 1.0
     print(lerp(0.0, 10.0, 0.25));                                                      // 2.5
-    print(next_pow2(0), " ", next_pow2(1), " ", next_pow2(5), " ", next_pow2(64));     // 1 1 8 64
+    let max_pow2: i64 = 1 << 62;
+    print(next_pow2(-10), " ", next_pow2(0), " ", next_pow2(1), " ", next_pow2(5), " ",
+          next_pow2(64));                                                              // 1 1 1 8 64
+    print(next_pow2(max_pow2 - 1) == max_pow2, " ", next_pow2(max_pow2) == max_pow2);  // true true
     print(popcount(255), " ", popcount(0), " ", clz(1), " ", ctz(8), " ", clz(0));      // 8 0 63 3 64
     let top: u64 = 0x8000000000000000;
     let ones: u64 = 0xffffffffffffffff;
@@ -134,6 +140,76 @@ fn random() {
     print(low > 19400 && low < 20600);                // true
 }
 
+// The fixed-seed draws follow splitmix64 and rand_int's rejection by hand
+// (or in a few lines of Python with 64-bit masks).
+fn random_helpers() {
+    var r = rng { 1 };
+    var a: i64[8];
+    for i in 8 { a[i] = r.rand_range(-10, 21); }
+    // -8 -3 5 4 2 -8 -10 -7
+    print(a[0], " ", a[1], " ", a[2], " ", a[3], " ", a[4], " ", a[5], " ", a[6], " ", a[7]);
+    // Without lo, rand_range starts at 0 and draws as rand_int does.
+    var b = rng { 2 };
+    var c = rng { 2 };
+    var same_int = true;
+    for i in 100 { if b.rand_range(7) != c.rand_int(7) { same_int = false; } }
+    print(same_int);                                  // true
+    // rand_f32 is the top 24 bits over 2^24, exactly.
+    var f = rng { 3 };
+    let f0 = (f.rand_f32() * 16777216.0) as i64;
+    let f1 = (f.rand_f32() * 16777216.0) as i64;
+    let f2 = (f.rand_f32() * 16777216.0) as i64;
+    print(f0, " ", f1, " ", f2);                      // 1903380 11748975 10284008
+    var g = rng { 4 };
+    print(g.rand_range(-4611686018427387904, 9223372036854775807));   // 3347269030627216074
+
+    // Bounds: a negative lo, a size of 1, the top of i64, a huge size.
+    var ok = true;
+    var seen = [false, false, false];
+    for i in 1000 {
+        let v = r.rand_range(-5, 3);
+        if v < -5 || v > -3 { ok = false; } else { seen[v + 5] = true; }
+        if r.rand_range(-7, 1) != -7 { ok = false; }
+        let t = r.rand_range(9223372036854775806, 2);
+        if t < 9223372036854775806 { ok = false; }
+        let h = r.rand_range(-9223372036854775807 - 1, 9223372036854775807);
+        if h == 9223372036854775807 { ok = false; }
+        let x = r.rand_f32();
+        if x < 0.0 || x >= 1.0 { ok = false; }
+        if x * 16777216.0 != (x * 16777216.0) as i64 { ok = false; }
+    }
+    print(ok, " ", seen[0] && seen[1] && seen[2]);   // true true
+    var low_ok = true;
+    for i in 1000 {
+        let v = r.rand_range(3);
+        if v < 0 || v > 2 { low_ok = false; }
+    }
+    print(low_ok);                                    // true
+
+    // rand_gaussian: the same seed gives the same draws, and 100000 of them
+    // have mean 0 and variance 1 (standard errors 0.0032 and 0.0045), with
+    // 68.3% inside one standard deviation.
+    var n1 = rng { 99 };
+    var n2 = rng { 99 };
+    var same = true;
+    for i in 10 { if n1.rand_gaussian() != n2.rand_gaussian() { same = false; } }
+    print(same);                                      // true
+    let n = 100000;
+    var sum = 0.0;
+    var sum_sq = 0.0;
+    var inside = 0;
+    for i in n {
+        let z = n1.rand_gaussian();
+        sum += z;
+        sum_sq += z * z;
+        if z > -1.0 && z < 1.0 { inside += 1; }
+    }
+    let mean = sum / n;
+    let variance = sum_sq / n - mean * mean;
+    print(abs(mean) < 0.02, " ", abs(variance - 1.0) < 0.03, " ",
+          inside > 67300 && inside < 69300);          // true true true
+}
+
 fn searching() {
     let xs = [5, 3, 9, 1, 7];
     var s = 0;
@@ -143,6 +219,12 @@ fn searching() {
     var tot = 0;
     each_chunk(xs, 2) { c, i => chunks += 1; tot += c.len * (i + 1); };
     print(chunks, " ", tot);                                                   // 3 9
+    var big_chunks = 0; // chunk size larger than slice, 1 chunk containing all elements
+    each_chunk(xs, 10) { c, i => big_chunks += 1; assert(c.len == xs.len); };
+    assert(big_chunks == 1);
+    var empty_chunks = 0; // empty slice, run 0 times
+    each_chunk(xs[..0], 2) { c, i => empty_chunks += 1; };
+    assert(empty_chunks == 0);
     let f = find(xs) { it > 6 };
     if f { print(f); }                                                         // 9
     print(find_index(xs) { it == 1 }, " ", find_index(xs) { it == 2 });        // 3 -1
@@ -157,6 +239,10 @@ fn searching() {
     print(p, " ", found);                                                      // 3 true
     let q, found2 = binary_search(sorted, 4);
     print(q, " ", found2);                                                     // 2 false
+    let desc = [10, 8, 6, 4, 2];
+    let r, found3 = binary_search(desc, 8) {a, b => b < a};
+    let s, found4 = binary_search(desc, 5) { a, b => b < a };
+    print(r, " ", found3, " ", s, " ", found4);                                // 1 true 3 false
     print(find("hello world", "o w"), " ", rfind("hello world", "o"), " ", find("abc", "x"));   // 4 7 -1
     print(find("aab", "ab"), " ", rfind("abab", "ab"), " ", find("ab", ""), " ", rfind("ab", ""),
           " ", find("a", "ab"));                                               // 1 2 0 2 -1
@@ -186,7 +272,7 @@ fn inplace() {
     fill(xs, 7);
     print(xs[0], xs[1], xs[2]);                                                // 777
     var d = [0, 0, 0];
-    copy_into(d, [4, 5, 6]);
+    copy_from(d, [4, 5, 6]);
     print(d[2]);                                                               // 6
     var r = [1, 2, 3, 4];
     reverse(r);
@@ -273,6 +359,23 @@ fn strings() {
     small.push('|');
     format_uint(small, 255, 16, 0, ' ');
     print(small);                                                              // -007|ff
+    var defs: u8[..64] = [];
+    format_int(defs, -42);
+    defs.push('|');
+    format_int(defs, 255, 16);
+    defs.push('|');
+    format_uint(defs, 42);
+    defs.push('|');
+    format_uint(defs, 255, 16);
+    defs.push('|');
+    format_flt(defs, 3.14159, 2);
+    defs.push('|');
+    format_flt_exact(defs, 0.1, 6);
+    print(defs);                                                               // -42|ff|42|ff|3.14|0.100000
+    var uleb: u8[..16] = [];
+    format_uleb(uleb, 300);
+    let uv, un = parse_uleb(uleb);
+    print(uv, " ", un);                                                        // 300 2
     var f: u8[>..] = [];
     format_flt(f, 3.14159, 2);
     f.push(' ');
@@ -304,6 +407,16 @@ fn strings() {
     h.resize(0);
     format_flt(h, 1.7976931348623157e308, 0);
     print(h.len, " ", h[..10]);                                                // 309 1797693134
+    let negzero: f64 = -0.0;
+    h.resize(0);
+    format_flt(h, negzero, 0);
+    h.push(' ');
+    format_flt(h, negzero, 2);
+    h.push(' ');
+    format_flt(h, negzero, 20);
+    h.push(' ');
+    format_flt(h, 0.0, 2);
+    print(h);                                                                  // -0 -0.00 -0.00000000000000000000 0.00
     let v, ok = parse_int("-123");
     print(v, " ", ok);                                                         // -123 true
     let v2, ok2 = parse_int("12x");
@@ -321,9 +434,37 @@ fn strings() {
     // 2^53 + 1 takes 54 bits: the mantissa rounds (to even) as it converts.
     let fl3, okf3 = parse_flt("9007199254740993");
     print(fl3 == 9007199254740992.0, " ", okf3);                               // true true
+    // print and format write the non-finite values as inf, -inf and nan, and
+    // parse_flt reads exactly those spellings back.
+    let pinf, piok = parse_flt("inf");
+    let ninf, niok = parse_flt("-inf");
+    let pnan, pnok = parse_flt("nan");
+    print(pinf, " ", ninf, " ", pnan, " ", piok, " ", niok, " ", pnok);        // inf -inf nan true true true
+    let ri, riok = parse_flt(str(pinf));
+    let rni, rniok = parse_flt(str(ninf));
+    let rn, rnok = parse_flt(str(pnan));
+    print(riok, " ", rniok, " ", rnok, " ", ri == pinf, " ", rni == ninf,
+          " ", rn != rn);                                                      // true true true true true true
+    var fb: u8[>..] = [];
+    format(fb, pinf);
+    let fi, fiok = parse_flt(fb);
+    fb.resize(0);
+    format(fb, ninf);
+    let fni, fniok = parse_flt(fb);
+    fb.resize(0);
+    format(fb, pnan);
+    let fnan, fnanok = parse_flt(fb);
+    print(fiok, " ", fniok, " ", fnanok, " ", fi == pinf, " ", fni == ninf,
+          " ", fnan != fnan);                                                  // true true true true true true
+    // Only the spellings above, not strtod's wider set.
+    for bad in ["in", "infx", "infinity", "Inf", "-nan", "nanx", "nan(x)"] {
+        let bv, bok = parse_flt(bad);
+        assert(!bok && bv == 0.0);
+    }
     print(compare("abc", "abd"), " ", compare("b", "a"), " ", compare("a", "a"), " ",
           compare("ab", "abc"));                                               // -1 1 0 -1
     print(trim("  hi \n"), "|", trim_start("  x"), "|", trim_end("y  "), "|");   // hi|x|y|
+    print(trim("\x0bX\x0c").len, " ", words("a\x0bb\x0cc").len);               // 1 3
     let parts = split("a,b,,c", ',');
     print(parts.len, " ", parts[0], parts[3], " ", parts[2].len);              // 4 ac 0
     var n = 0;
@@ -391,6 +532,7 @@ fn main() {
     scalars();
     hashing();
     random();
+    random_helpers();
     searching();
     transforming();
     inplace();

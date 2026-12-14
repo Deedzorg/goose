@@ -83,6 +83,7 @@ fixture or check that runs it again alone.
 """
 
 import argparse
+import ctypes
 import json
 import concurrent.futures
 import fnmatch
@@ -178,6 +179,26 @@ def first_line(path):
         return f.readline()
 
 
+def parse_xfail(line):
+    """The (stage, detail) of a first line holding an xfail marker, or None."""
+    line = line.rstrip()
+    if line.startswith("// xfail:"):
+        stage, _, detail = line[len("// xfail:"):].strip().partition(" ")
+        return stage, detail
+    return None
+
+
+def xfail_marker(path):
+    """A first-line marker records the one known incorrect outcome."""
+    return parse_xfail(first_line(path))
+
+
+def stdout_xfail_levels(stage):
+    """The levels a `stdout-O1,O2` stage names, or None for another stage."""
+    match = re.fullmatch(r"stdout-(O[012](?:,O[012])*)", stage)
+    return frozenset(level[1] for level in match[1].split(",")) if match else None
+
+
 def debug_fixture(f, line):
     """Whether a fixture also runs with GS_DEBUG: codegen_exec.goose and
     those whose first line asks for it."""
@@ -185,8 +206,13 @@ def debug_fixture(f, line):
 
 
 def fixture_levels(levels, line):
-    """Selected optimizer regressions exercise O1 as well as the profile levels."""
-    return tuple(sorted(set(levels) | {"1"})) if "all-levels" in line else levels
+    """Selected optimizer regressions exercise O1 as well as the profile levels,
+    and a known incorrect output also runs at every level its marker names."""
+    extra = {"1"} if "all-levels" in line else set()
+    marker = parse_xfail(line)
+    if marker and (known := stdout_xfail_levels(marker[0])):
+        extra |= known
+    return tuple(sorted(set(levels) | extra)) if extra else levels
 
 
 def has_bce_annotations(f):
@@ -332,7 +358,7 @@ class Section:
 
     def __init__(self, title, verbose, github):
         self.title, self.verbose, self.github = title, verbose, github
-        self.oks, self.fails, self.failures = 0, [], 0
+        self.oks, self.xfails, self.fails, self.failures = 0, 0, [], 0
         # What --filter takes to run each failure again alone, in order.
         self.reruns = []
         # "title": the title is on a line not yet ended; "group": a GitHub
@@ -349,7 +375,10 @@ class Section:
         self.failures += out.failures
         for line in "".join(out.text).splitlines():
             if line.startswith("ok   "):
-                self.oks += 1
+                if line.startswith("ok   XFAIL "):
+                    self.xfails += 1
+                else:
+                    self.oks += 1
                 if self.github:
                     if self.state != "group":
                         sys.stdout.write(f"::group::{self.title} (continued)\n")
@@ -370,7 +399,9 @@ class Section:
     def close(self):
         # A failure that printed no FAIL line still counts.
         fails = max(len(self.fails), self.failures)
-        counts = f"{self.oks} ok" + (f", {fails} FAIL" if fails else "")
+        counts = f"{self.oks} ok" + (f", {self.xfails} XFAIL" if self.xfails else "")
+        if fails:
+            counts += f", {fails} FAIL"
         if self.state == "title":
             sys.stdout.write(f": {counts}\n")
         else:
@@ -426,6 +457,7 @@ class Runner:
         # number of files and jobs.
         self.batch = 0
         self.fronts = {}
+        self.xfail_outputs = {}
         # Slots shown before any section print as they are.
         self.sections = [(None, [])]
         self.gpulock = None
@@ -680,7 +712,7 @@ class Runner:
             return None
         if not self.check_stderr(name, label, err, required=aborts):
             return None
-        return joined(out)
+        return out
 
     def check_stderr(self, name, label, err, required=False):
         stderr_file = HERE / "expected" / f"{name}.stderr"
@@ -695,16 +727,74 @@ class Runner:
                 return False
         return True
 
-    def check_stdout(self, name, label, out):
+    def check_stdout(self, name, label, out, known=None):
         expfile = HERE / "expected" / f"{name}.out"
         if not expfile.exists():
             self.fail(f"missing expected-output {label}")
             return False
         want = joined(tc.decode(expfile.read_bytes()))
-        if out != want:
-            self.fail(f"expected-output {label}", f"--- got:\n{out}\n--- want:\n{want}")
-            return False
-        return True
+        if joined(out) == want:
+            if known is not None:
+                self.fail(f"XPASS {label}: remove the xfail marker")
+                return False
+            return True
+        if known is not None and out.removesuffix("\n") == known:
+            self.ok(f"XFAIL {label}")
+            return True
+        self.fail(f"expected-output {label}", f"--- got:\n{out}\n--- want:\n{want}")
+        return False
+
+    def check_outputs(self, f, label, runs):
+        """Report one outcome for this backend after checking its optimization levels."""
+        marker = self.xfail_outputs.get(f)
+        if marker is not None:
+            known_levels, known = marker
+            for level in sorted(runs):
+                if level not in known_levels and not self.check_stdout(
+                        f.stem, f"{label} -O{level} {f.name}", runs[level]):
+                    return
+            for level in sorted(known_levels & runs.keys()):
+                self.check_stdout(f.stem, f"{label} -O{level} {f.name}", runs[level], known=known)
+        elif len({joined(out) for out in runs.values()}) != 1:
+            self.fail(f"{label}-output-differs-by-O {f.name}")
+        elif self.check_stdout(f.stem, f"{label} {f.name}", runs["2"]):
+            self.ok(f"{'cgen+run' if label == 'cgen' else label} {f.name}")
+
+    def known_compile_failure(self, f, stage, detail):
+        """Check the failing compiler phase without scheduling dependent builds or runs."""
+        for level in (("0", "2") if stage == "codegen" else (None,)):
+            args = ["--check"] if level is None else [
+                f"-O{level}", "-o", self.gendir / f"{f.stem}-xfail-O{level}.c"]
+            code, out, err = self.goose("--roundtrip", *args, f)
+            log = out + err
+            label = f"{stage} {f.name}" if level is None else f"{stage} -O{level} {f.name}"
+            diagnostic = "error" if stage == "typecheck" else "codegen"
+            headers = re.findall(r"^(\S.*?):\d+(?::\d+)?: (error|codegen): (.+)$", err, re.M)
+            if code == 0:
+                self.fail(f"XPASS {label}: remove the xfail marker")
+            elif (code != 1 or not re.search(r"^roundtrip ok:", log, re.M) or
+                  (stage == "codegen" and not re.search(r"^typechecked ok:", log, re.M)) or
+                  len(headers) != 1 or Path(headers[0][0]) != f or
+                  headers[0][1] != diagnostic or not headers[0][2].startswith(detail)):
+                self.fail(f"unexpected failure {label}", log)
+            elif self.check_warnings(f, out, err):
+                self.ok(f"XFAIL {label}")
+
+    def typecheck_error(self, f, result):
+        code, out, err = self.screened(f, result)
+        marker = xfail_marker(f)
+        if not re.search(r"^parsed ok:", out + err, re.M):
+            self.fail(f"tc-error-parses {f.name}", out + err)
+        elif marker is not None and (marker != ("accepts-invalid", "") or not error_markers(f)):
+            self.fail(f"invalid xfail marker or missing // error: in {f.name}")
+        elif marker and code == 0 and re.search(r"^typechecked ok:", out + err, re.M):
+            if self.check_warnings(f, out, err):
+                self.ok(f"XFAIL typecheck {f.name}")
+        elif self.check_error(f, "expected-tc-error", code, out, err):
+            if marker:
+                self.fail(f"XPASS typecheck {f.name}: remove the xfail marker")
+            else:
+                self.ok(f"tc-error {f.name}")
 
     def check_error(self, path, label, code, out, err):
         # CompileError exits with 1. Signals, access violations and assertion
@@ -980,10 +1070,7 @@ class Runner:
                         continue
                     runs[ol] = out
                 if not bad:
-                    if len(set(runs.values())) != 1:
-                        self.fail(f"cgen-output-differs-by-O {f.name}")
-                    elif self.check_stdout(name, f.name, runs["2"]):
-                        self.ok(f"cgen+run {f.name}")
+                    self.check_outputs(f, "cgen", runs)
 
         if not self.jit:
             return
@@ -1015,10 +1102,7 @@ class Runner:
                 runs[ol] = out
             if bad:
                 return
-            if len(set(runs.values())) != 1:
-                self.fail(f"jit-output-differs-by-O {f.name}")
-            elif self.check_stdout(name, f"jit {f.name}", runs["2"]):
-                self.ok(f"jit {f.name}")
+            self.check_outputs(f, "jit", runs)
 
     def dump_program(self, f, res, argv):
         """A stable dump can still change grouping and therefore semantics:
@@ -1222,6 +1306,7 @@ class Runner:
             "shape_strip_fixed": f"{strip} 4", "shape_strip_div": f"{strip} 4",
             "shape_sum_dot": sums, "shape_sum_count": sums, "shape_sum_f32": sums,
             "shape_sum_range": sums, "shape_sum_spec": sums, "keep_sum_reads": None,
+            "shape_sum_whole": sums, "shape_sum_ragged": sums, "shape_sum_fixed": sums,
             "shape_bound_count": f"{bound} 8", "shape_bound_any": f"{bound} 8",
             "shape_bound_all": f"{bound} 8", "shape_bound_for": f"{bound} 6",
             "shape_bound_grow": f"{bound} 8",
@@ -1243,6 +1328,19 @@ class Runner:
         if "gs_divu32_q(" not in body or re.search(r"\bgs_(?:div|mod)_u32\(", body):
             self.fail("loop shapes shape_strip_div", "a division not by the divisor's magic number")
             valid = False
+        # From 0 to a constant multiple of the block size, the blocks run every
+        # iteration and there is no loop for the rest (CodeGen::GenBlocked,
+        # #210); any other count, constant or not, keeps it.
+        tails = {
+            "shape_sum_whole": False, "shape_sum_fixed": False, "shape_sum_ragged": True,
+            "shape_sum_count": True, "shape_sum_dot": True, "shape_strip_fixed": True,
+        }
+        for name, want in tails.items():
+            got = bool(re.search(r"^\s*for \(; ", texts.get(name, ""), re.MULTILINE))
+            if got != want:
+                self.fail(f"loop shapes {name}",
+                          f"loop for the rest: got {got}, want {want}")
+                valid = False
         # A && or || condition is a chain of branches (CodeGen::GenBranch):
         # neither the 0/1 flag the right operand sets inside an `if`, which
         # a value keeps, nor the two flags combined with & or | of a loop that
@@ -1631,6 +1729,20 @@ def main():
         [f for f in kind if r.selected(fixture_name(f))]
         for kind in (tests, parse_errors, tc_errors, recovery))
 
+    compile_failures = {}
+    for f in tests:
+        marker = xfail_marker(f)
+        if marker is None:
+            continue
+        stage, detail = marker
+        if stage in ("typecheck", "codegen") and detail:
+            compile_failures[f] = marker
+        elif (known := stdout_xfail_levels(stage)) and detail:
+            r.xfail_outputs[f] = (known, detail)
+        else:
+            ap.error(f"invalid xfail marker in {f}")
+    tests = [f for f in tests if f not in compile_failures]
+
     # The generated programs below take long to check; they start before the
     # fixtures. Their files are written here, before any job reads them.
     call_chain_file = deepdir / "call_chain.goose"
@@ -1759,7 +1871,7 @@ def main():
         code, out, err = r.goose("--tokens", HERE / "syntax" / "lexer_tokens.goose")
         if code != 0:
             r.fail("lex lexer_tokens.goose", out + err)
-        elif r.check_stdout("lexer_tokens", "lexer_tokens.goose", joined(out)):
+        elif r.check_stdout("lexer_tokens", "lexer_tokens.goose", out):
             r.ok("lex lexer_tokens.goose")
     r.show_task(lexer_tokens)
 
@@ -1906,6 +2018,103 @@ def main():
         else:
             r.ok(f"member parameters {f.name}")
     r.show_task(member_params)
+    # Both functions store a u32 link. Only set_narrow can cross from a
+    # frame object's tail to its header. Check the emitted paths independently
+    # of the addresses chosen when the programs run.
+    def relative_store_c(f, fn, split):
+        label = f"relative store in {f.stem}.{fn}"
+        cfile = gendir / f"{f.stem}-store-check.c"
+        code, out, err = r.goose("-O0", "-o", cfile, f)
+        if code != 0:
+            r.fail(label, out + err)
+            return
+        body = re.search(r"^static [^\n;]*\b" + fn + r"_g\w*\([^\n]*\) \{\n(.*?)^\}\n",
+                         cfile.read_text(), re.MULTILINE | re.DOTALL)
+        if not body or "gs_abort(GS_E_RELOFF" not in body[1]:
+            r.fail(label, body[1] if body else f"missing {fn}")
+        elif ("#if GS_STACK_RESERVE" in body[1]) == split or ("(uintptr_t)" in body[1]) != split:
+            r.fail(label, body[1])
+        else:
+            r.ok(label)
+    r.show_task(relative_store_c, HERE / "codegen" / "frame_relative_offsets.goose", "set_narrow", True)
+    r.show_task(relative_store_c, HERE / "storage" / "relative_destination_results.goose", "make", False)
+    # A large fixed variable at its only use is the callee's argument itself
+    # (CodeGen::SingleUses, MovableArg); one read again, or read through a
+    # reference or a deferred body, or used in a loop it is declared outside
+    # of, is copied first. At -O0, which inlines nothing.
+    def last_use_moves():
+        f = HERE / "codegen" / "last_use_moves.goose"
+        cfile = gendir / "last_use_moves-shapes.c"
+        code, out, err = r.goose("-O0", "-o", cfile, f)
+        if code != 0:
+            r.fail(f"last-use moves {f.name}", out + err)
+            return
+        text = cfile.read_text()
+        def given(fn, var):
+            return re.search(rf"\b{fn}_g\(&\(\*{var}_g\)[,)]", text) is not None
+        # ("spoil", "d") is pass_on's parameter handed on.
+        moved = [("bump", "a"), ("spoil", "dl"), ("spoil", "d")]
+        copied = [("bump", "b"), ("spoil", "c"), ("bump", "c"), ("spoil", "e"),
+                  ("both", "h"), ("spoil", "j"), ("pass_on", "m"), ("read_after", "m"),
+                  ("spoil", "n"), ("spoil", "q"), ("spoil", "w"), ("spoil", "ix"),
+                  ("spoil", "px"), ("spoil", "sx"), ("spoil", "dx"), ("spoil2", "cx")]
+        wrong = [f"{fn}({v}) not given" for fn, v in moved if not given(fn, v)]
+        wrong += [f"{fn}({v}) given" for fn, v in copied if given(fn, v)]
+        if wrong:
+            r.fail(f"last-use moves {f.name}", ", ".join(wrong))
+        else:
+            r.ok(f"last-use moves {f.name}")
+    r.show_task(last_use_moves)
+    # Specializations whose C is the same but for the names of the functions
+    # they call and the numbers of their long-distance returns are written
+    # once (CodeGen::MergeSpecs): every function of the fixture but main and
+    # triple is specialized twice (--specs), and has one C function, at -O0,
+    # which inlines nothing, but for mapped, whose copies differ in a
+    # constant and keep two. total's copies call triple, specialized once,
+    # whose name stays in their text. ignore and discard, two functions
+    # whose C is the same (checked, so that this is not vacuous), keep one
+    # each, as only copies of one function merge. Each target number thrown
+    # is one that a kept target catches, and only the kept targets' channels
+    # are declared.
+    def merged_specs():
+        f = HERE / "codegen" / "merged_specs.goose"
+        cfile = gendir / "merged_specs-merged.c"
+        code, out, err = r.goose("-O0", "--specs", "-o", cfile, f)
+        if code != 0:
+            r.fail(f"merged specs {f.name}", out + err)
+            return
+        text = cfile.read_text()
+        names = ["total", "ping", "pong", "reject", "check", "scan", "outer", "inner", "leaf",
+                 "wide_sum", "doubled", "ignore", "discard"]
+        specs = re.findall(r"^// spec \d+:[^\n]*\nfn (\w+)\(", out, re.MULTILINE)
+        wrong = [f"{n}: {specs.count(n)} specializations, want {want}"
+                 for n, want in [(n, 2) for n in names + ["mapped"]] + [("triple", 1)]
+                 if specs.count(n) != want]
+        for n, er, want in ([(n, "", 1) for n in names + ["triple"]] +
+                            [("doubled", "_er", 1), ("mapped", "", 2)]):
+            defs = re.findall(rf"^static [^\n;]*\b{n}_g(?:_\d+)?{er}\([^\n]*\) \{{$",
+                              text, re.MULTILINE)
+            if len(defs) != want:
+                wrong.append(f"{n}{er}: {len(defs)} C functions, want {want}")
+        # A function's parameters and body, without its name.
+        def body(n):
+            m = re.search(rf"^static [^\n;]*\b{n}_g(?:_\d+)?(\([^\n]*\) \{{\n.*?^\}})$",
+                          text, re.MULTILINE | re.DOTALL)
+            return m.group(1) if m else None
+        if body("ignore") is None or body("ignore") != body("discard"):
+            wrong.append("ignore and discard: not the same C, so keeping them apart tests nothing")
+        caught = re.findall(r"\bgs_rf == (\d+)\)", text)
+        thrown = set(re.findall(r"\bgs_rf = ([1-9]\d*);", text))
+        declared = set(re.findall(r"^static GS_TLS [^\n]*\bgs_lret_(\d+)_0;$", text, re.MULTILINE))
+        if len(caught) != 3 or len(set(caught)) != 3:
+            wrong.append(f"targets caught: {caught}, want 3 distinct")
+        if not thrown or not thrown <= set(caught) or declared != set(caught):
+            wrong.append(f"thrown {sorted(thrown)}, caught {caught}, declared {sorted(declared)}")
+        if wrong:
+            r.fail(f"merged specs {f.name}", ", ".join(wrong))
+        else:
+            r.ok(f"merged specs {f.name}")
+    r.show_task(merged_specs)
     # Root descriptors expose ordinary component metadata to top caching and
     # loop-view hoisting, even when Goose leaves the helper out of line.
     def root_owner_caches():
@@ -2172,30 +2381,38 @@ def main():
         r.show_task(runtime_lifecycle, "runtime_threads_lifecycle", "threads")
         r.show_task(runtime_lifecycle, "runtime_trim_memory", "runtime")
 
-        # A library build's C host: goose_exit ends the program and goose_init
-        # starts it again over fresh globals and queues, and ending it while a
-        # worker still runs is a runtime error.
-        def host_exit():
-            src = HERE / "threads" / "host_exit.goose"
-            cfile = gendir / "host_exit.c"
-            code, out, err = r.goose("-O1", "--header", gendir / "host_exit.h", "-o", cfile, src)
+        # Library builds' C hosts, each built with the C the compiler writes for
+        # its program (--header). host_exit's ends the program with goose_exit
+        # and starts it again over fresh globals and queues, and ending it
+        # while a worker still runs is a runtime error. export's and
+        # bce_export_entry's call the exports' wrappers, which only a C host
+        # may (§7.11).
+        def host_program(sub, stem, hostc, runs):
+            src = HERE / sub / f"{stem}.goose"
+            cfile = gendir / f"{stem}.c"
+            code, out, err = r.goose("-O1", "--header", gendir / f"{stem}.h", "-o", cfile, src)
             if code != 0:
-                r.fail("host-exit cgen host_exit.goose", out + err)
+                r.fail(f"host cgen {stem}.goose", out + err)
                 return
             # Beside the header it includes.
-            host = gendir / "host_exit_main.c"
-            shutil.copyfile(HERE / "threads" / "host_exit.c", host)
-            out_exe = gendir / f"host_exit{tc.EXE_SUFFIX}"
+            host = gendir / f"{stem}_main.c"
+            shutil.copyfile(HERE / sub / hostc, host)
+            out_exe = gendir / f"{stem}{tc.EXE_SUFFIX}"
             ok, log = cc.compile([host, cfile], out_exe, opt=1, extra=extra, strict_decls=True,
-                                 runtime=r.runtime, log=gendir / "host_exit.cc.log")
+                                 runtime=r.runtime, log=gendir / f"{stem}.cc.log")
             if not ok:
-                r.fail("host-exit cc host_exit", "\n".join(log.splitlines()[:8]))
+                r.fail(f"host cc {stem}", "\n".join(log.splitlines()[:8]))
                 return
-            for name, argv in (("host_exit_c", []), ("host_exit_live", ["live"])):
+            for name, argv in runs:
                 out = r.run_expected([out_exe] + argv, name, name)
                 if out is not None and r.check_stdout(name, name, out):
                     r.ok(f"host {name}")
-        r.show_task(host_exit)
+        r.show_task(host_program, "threads", "host_exit", "host_exit.c",
+                    (("host_exit_c", []), ("host_exit_live", ["live"])))
+        r.show_task(host_program, "codegen", "export", "export_host.c",
+                    (("export_host", []), ("export_host_early", ["early"])))
+        r.show_task(host_program, "optimizer", "bce_export_entry", "bce_export_entry_host.c",
+                    (("bce_export_entry_host", []),))
 
         # The same coverage test through clang, release and debug. A compiler
         # that accepts more C than the standard does is not what checks the
@@ -2329,7 +2546,7 @@ def main():
                     out = r.check_run(name, label, *tc.run_capture([out_exe, "modes"]))
                     if out is None:
                         continue
-                    lines = out.splitlines()
+                    lines = joined(out).splitlines()
                     got = lines[-1].split() if lines else []
                     plain = {"fused" if arm else "separate"}
                     simd = ({"fused"} if arm else {"separate"} if level == "0" else
@@ -2388,7 +2605,8 @@ def main():
             r.show_task(clang_simd, "simd_versions", HERE / "codegen" / "simd_versions.goose",
                         clang_simd_versions)
             r.show_task(clang_simd, "stdlib_base64", HERE / "stdlib" / "stdlib_base64.goose",
-                        clang_simd_named("base64_encode", "base64_decode"))
+                        clang_simd_named("base64_encode", "base64_decode",
+                                         "base64_encode_url", "base64_decode_url"))
             r.show_task(clang_mul_add)
             r.show_task(clang_vec)
 
@@ -2407,6 +2625,18 @@ def main():
             checks.append(("run", code == 0 and out.strip() == "verbs", out + err))
         code, out, err = tc.run_capture([exe, "check", probe])
         checks.append(("check", code == 0 and not out and not err, out + err))
+        # A large write can fail immediately; a short dump may fail only on close.
+        for flag, tail, marker in [("--emit-runtime", [], "GS_RUNTIME_OBJECT"),
+                                   ("--dump-file", [probe], 'print("verbs")')]:
+            dest = gendir / (flag[2:] + ".txt")
+            command = [exe, "check", flag] if tail else [exe, flag]
+            code, out, err = tc.run_capture([*command, dest, *tail])
+            checks.append((flag, code == 0 and dest.is_file() and
+                           marker in dest.read_text(encoding="utf-8"), out + err))
+            if Path("/dev/full").is_char_device():
+                code, out, err = tc.run_capture([*command, "/dev/full", *tail])
+                checks.append((f"{flag} write failure", code == 1 and "cannot write" in err
+                               and "/dev/full" in err and "wrote " not in out, out + err))
         code, out, err = tc.run_capture([exe, "check", "--stats", probe])
         checks.append(("check --stats", code == 0 and "typechecked ok" in out + err and
                        "verbs" not in out, out + err))
@@ -2456,12 +2686,14 @@ def main():
                 script = gendir / f"completion.{shell}"
                 tc.write_text(script, out)
                 if shell == "bash":
-                    tc.write_text(gendir / "complete_me.goose", "fn main() {}\n")
+                    probe_dir = gendir / "completion_probe"
+                    probe_dir.mkdir(parents=True, exist_ok=True)
+                    tc.write_text(probe_dir / "complete_me.goose", "fn main() {}\n")
                     probe_sh = (f"source '{script}'; t() {{ COMP_WORDS=(\"$@\"); "
                                 "COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 )); COMPREPLY=(); _goose; "
                                 "echo \"${COMPREPLY[*]}\"; }; t goose bu; t goose build --dr; t goose complete_m")
                     r2 = subprocess.run(["bash", "-c", probe_sh], capture_output=True, text=True,
-                                        cwd=gendir)
+                                        cwd=probe_dir)
                     lines = r2.stdout.splitlines()
                     checks.append(("completion bash, run", lines == ["build", "--dry-run", "complete_me.goose"],
                                    r2.stdout + r2.stderr))
@@ -2486,6 +2718,17 @@ def main():
         code, out, err = tc.run_capture([exe, "check", "--stack-reserve", "5000", probe])
         checks.append(("check --stack-reserve 5000 (refused)",
                        code == 1 and "from 64 KB" in err, out + err))
+        # --no-bce warns that the program's checkfree functions go unverified,
+        # and not about the standard library's.
+        nobce = gendir / "verbs_nobce.goose"
+        tc.write_text(nobce, "import std;\nfn main() { print(min(1, 2)); }\n")
+        code, out, err = tc.run_capture([exe, "check", "--no-bce", nobce])
+        checks.append(("check --no-bce, std's checkfree", code == 0 and not out and not err, out + err))
+        tc.write_text(nobce, "import std;\ncheckfree fn f(x: i64) -> i64 { min(x, 2) }\n"
+                             "fn main() { print(f(1)); }\n")
+        code, out, err = tc.run_capture([exe, "check", "--no-bce", nobce])
+        checks.append(("check --no-bce, a checkfree fn", code == 0 and
+                       "checkfree is not verified under --no-bce" in err, out + err))
         # The help: `goose --help` on the commands, `goose <command> --help`
         # and `goose help <topic>` on each, which between them name every
         # option the driver reads, but for the hidden shader ones.
@@ -2590,6 +2833,91 @@ def main():
                 good = code == 0 and out2.strip() == "verbs"
                 out, err = out + out2, err + err2
             checks.append(("build", good, out + err))
+
+            shared_src = gendir / "verbs_shared.goose"
+            tc.write_text(shared_src,
+                          'export "goose_add" fn add(a: i32, b: i32) -> i32 { a + b }\n')
+            shared_suffix = ".dll" if tc.IS_WINDOWS else ".dylib" if tc.IS_MACOS else ".so"
+            shared_out = gendir / ("verbs_shared" + shared_suffix)
+            code, out, err = tc.run_capture(
+                [exe, "build", "--shared", "-o", str(shared_out), shared_src])
+            good = code == 0 and shared_out.exists()
+            detail = out + err
+            if good:
+                try:
+                    lib = ctypes.CDLL(str(shared_out.resolve()))
+                    lib.goose_init.argtypes = [ctypes.c_int,
+                                               ctypes.POINTER(ctypes.c_char_p)]
+                    lib.goose_init.restype = None
+                    lib.goose_add.argtypes = [ctypes.c_int32, ctypes.c_int32]
+                    lib.goose_add.restype = ctypes.c_int32
+                    lib.goose_exit.argtypes = []
+                    lib.goose_exit.restype = None
+                    lib.goose_init(0, None)
+                    good = lib.goose_add(20, 22) == 42
+                    lib.goose_exit()
+                except (AttributeError, OSError) as e:
+                    good = False
+                    detail += str(e)
+            checks.append(("build --shared", good, detail))
+
+            # On macOS a host records the library's install name and dyld
+            # reads it at launch: it must not be the -o path as written,
+            # which is relative to wherever the build ran.
+            if tc.IS_MACOS and shared_out.exists():
+                code, out, err = tc.run_capture(["otool", "-D", str(shared_out)])
+                want = "@rpath/" + shared_out.name
+                checks.append(("build --shared install name",
+                               code == 0 and out.strip().splitlines()[-1:] == [want],
+                               out + err))
+
+            # A shared build can also emit the C host header. Exercise the
+            # documented host surface and make sure the declarations are there.
+            shared_header = gendir / "verbs_shared.h"
+            shared_header_out = gendir / ("verbs_shared_header" + shared_suffix)
+            code, out, err = tc.run_capture(
+                [exe, "build", "--shared", "--header", str(shared_header),
+                 "-o", str(shared_header_out), shared_src])
+            good = code == 0 and shared_header_out.exists() and shared_header.exists()
+            detail = out + err
+            if good:
+                header_text = shared_header.read_text(encoding="utf-8", errors="replace")
+                good = all(name in header_text
+                           for name in ("goose_init", "goose_exit", "goose_add"))
+            checks.append(("build --shared --header", good, detail))
+
+            # Without -o, the platform's normal shared-library spelling is used.
+            default_src = gendir / "verbs_shared_default.goose"
+            tc.write_text(default_src,
+                          'export "goose_add" fn add(a: i32, b: i32) -> i32 { a + b }\n')
+            default_out = gendir / (
+                "verbs_shared_default.dll" if tc.IS_WINDOWS else
+                "libverbs_shared_default.dylib" if tc.IS_MACOS else
+                "libverbs_shared_default.so")
+            if default_out.exists():
+                default_out.unlink()
+            code, out, err = tc.run_capture([exe, "build", "--shared", default_src])
+            checks.append(("build --shared default output",
+                           code == 0 and default_out.exists(), out + err))
+
+            # Shared-library mode, like --header, requires something for the
+            # host to call.
+            no_export = gendir / "verbs_shared_no_export.goose"
+            tc.write_text(no_export, "fn helper() -> i32 { 1 }\n")
+            no_export_out = gendir / ("verbs_shared_no_export" + shared_suffix)
+            code, out, err = tc.run_capture(
+                [exe, "build", "--shared", "-o", str(no_export_out), no_export])
+            checks.append(("build --shared without export (refused)",
+                           code == 1 and
+                           "--header and --shared require at least one export fn"
+                           in out + err,
+                           out + err))
+
+            code, out, err = tc.run_capture([exe, "check", "--shared", probe])
+            checks.append(("check --shared (refused)",
+                           code == 1 and "--shared is an option of goose build" in err,
+                           out + err))
+
             dry = gendir / ("verbs_dry" + tc.EXE_SUFFIX)
             code, out, err = tc.run_capture([exe, "build", "--dry-run", "-o", str(dry), probe])
             checks.append(("build --dry-run", code == 0 and not dry.exists() and
@@ -2618,10 +2946,10 @@ def main():
     def cli_paths():
         from cli_paths import check_cli_paths
         try:
-            check_cli_paths(exe, cc, gendir)
+            check_cli_paths(exe, cc, gendir, jit=jit)
             r.ok("command line paths: new -o directories, \".\" and \"..\" sources, rooted "
                  "--include, unresolved imports, a directory as a source or an embed_file, "
-                 "no standard library, no runtime sources")
+                 "the configured standard library, no runtime sources")
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             r.fail("command line paths", str(e))
     r.show_task(cli_paths)
@@ -2636,6 +2964,62 @@ def main():
         except RuntimeError as e:
             r.fail("emit order", str(e))
     r.show_task(emit_order)
+
+    def deep_expressions():
+        from deep_expressions import check_deep_expressions
+        try:
+            check_deep_expressions(exe, cc, gendir)
+            r.ok("deep expressions: sums thousands of terms long, written as C a compiler "
+                 "takes, run" + (" and built" if cc else "") + ", operands still in order")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("deep expressions", str(e))
+    r.show_task(deep_expressions)
+
+    def copy_elision():
+        from copy_elision import check_copy_elision
+        try:
+            n = check_copy_elision(exe, cc, gendir)
+            r.ok(f"copy elision: {n} generated programs print the same at -O0 and -O2, with "
+                 "the copies of fixed structs over 256 bytes left out and with "
+                 "--no-copy-elision" + (", built" if cc else ", run"))
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("copy elision", str(e))
+    r.show_task(copy_elision)
+
+    def main_stack():
+        from main_stack import check_main_stack
+        try:
+            skipped = check_main_stack(exe, cc, gendir)
+            if skipped:
+                r.say(f"skip main stack ({skipped})")
+            else:
+                where = "run" + (" and built" if cc else "")
+                r.ok(f"main stack: a recursion of about 12 MB built / 24 MB in goose run, "
+                     f"{where} with the soft stack limit lowered to 8 MB")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("main stack", str(e))
+    r.show_task(main_stack)
+
+    def line_directives():
+        from line_directives import check_line_directives
+        try:
+            n = check_line_directives(exe, gendir)
+            r.ok(f"line directives: under -g, the C of {n} fixtures charges no gs_* function "
+                 "and not main to a Goose line")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("line directives", str(e))
+    r.show_task(line_directives)
+
+    def run_backtraces():
+        from run_backtraces import check_run_backtraces
+        try:
+            n = check_run_backtraces(exe, gendir)
+            r.ok(f"run backtraces: goose run -g prints the Goose frames of {n} aborts and "
+                 "crashes, and nothing changes without -g")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("run backtraces", str(e))
+    if jit:
+        r.show_task(run_backtraces)
 
     def diagnostics_json():
         from diagnostics_json import check_diagnostics_json
@@ -2690,6 +3074,16 @@ def main():
 
     r.section("native builds, packages and runtime I/O")
 
+    def shared_library_paths():
+        from shared_library_paths import check_shared_library_paths
+        try:
+            check_shared_library_paths(exe, cc, gendir)
+            r.ok("shared library paths: C host lookup from another directory and after relocation")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("shared library paths", str(e))
+    if cc and sys.platform.startswith("linux"):
+        r.show_task(shared_library_paths)
+
     def extern_types():
         from extern_types import check_extern_types
         try:
@@ -2739,7 +3133,7 @@ def main():
                 r.say(f"skip packages from git ({skipped})")
             else:
                 r.ok("packages from git: concurrent fetches, submodules, interrupted fetch, "
-                     "tag, commit, update, differing ref, offline")
+                     "tag, commit, update, differing ref, offline, cache path")
         except RuntimeError as e:
             r.fail("packages from git", str(e))
     r.show_task(git_packages)
@@ -2776,6 +3170,16 @@ def main():
     if cc:
         r.show_task(runtime_io)
 
+    def sleep_signals():
+        from sleep_signals import check_sleep_signals
+        try:
+            check_sleep_signals(exe, cc, gendir, jit=jit)
+            r.ok("sleep signals: sleep_ms lasts as asked while a handler takes signals")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("sleep signals", str(e))
+    if cc and not tc.IS_WINDOWS:
+        r.show_task(sleep_signals)
+
     def exit_race():
         from exit_race import check_exit_race
         try:
@@ -2799,6 +3203,19 @@ def main():
     if cc:
         r.show_task(huge_pages)
 
+    def libm_calls():
+        from libm_calls import check_libm_calls
+        try:
+            skipped = check_libm_calls(exe, [cc, clang], gendir)
+            if skipped:
+                r.say(f"skip libm calls ({skipped})")
+            else:
+                r.ok("libm calls: math's functions known to gcc and clang as libm's")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("libm calls", str(e))
+    if cc or clang:
+        r.show_task(libm_calls)
+
     def commit_limit():
         from commit_limit import check_commit_limit
         try:
@@ -2811,6 +3228,19 @@ def main():
             r.fail("commit limit", str(e))
     if cc:
         r.show_task(commit_limit)
+
+    def cmake_install():
+        from cmake_install import check_cmake_install
+        try:
+            skipped = check_cmake_install(exe, gendir, jit=jit)
+            if skipped:
+                r.say(f"skip CMake install ({skipped})")
+            else:
+                r.ok("CMake install: relocated compiler, stdlib, TinyCC and archive version")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("CMake install", str(e))
+    if cc:
+        r.show_task(cmake_install)
 
     def native_toolchain():
         from native_toolchain import check_native_toolchain
@@ -2904,15 +3334,13 @@ def main():
     # compiler run tells the two apart by whether it reported the parse done.
     tc_runs = r.goose_each(["--check"], tc_errors)
 
-    def tc_error(f):
-        code, out, err = r.screened(f, tc_runs[f]())
-        if not re.search(r"^parsed ok:", out + err, re.M):
-            r.fail(f"tc-error-parses {f.name}", out + err)
-        elif r.check_error(f, "expected-tc-error", code, out, err):
-            r.ok(f"tc-error {f.name}")
     r.section("typecheck errors (errors_tc/ and native modules' rejection tests)")
     for f in tc_errors:
-        r.show_later(tc_error, f)
+        r.show_later(lambda f=f: r.typecheck_error(f, tc_runs[f]()))
+
+    r.section("known compiler failures in positive fixtures")
+    for f, (stage, detail) in compile_failures.items():
+        r.show_task(r.known_compile_failure, f, stage, detail)
 
     # Recovery fixtures: several errors each, which the parser and the
     # checker go on past (docs/design/language_server.md §5 D), reported in
