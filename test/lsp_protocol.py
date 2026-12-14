@@ -15,12 +15,17 @@ must turn the text into what `goose format` writes, change only the lines
 that change, and be none for a formatted document; a document that does
 not parse, or one not open, gets null. A second client, with two_a.goose and two_b.goose as its entry
 files, renames a function both import and finds its references and callers
-in both programs. Each server is seen out. The row of docs/testing.md on
-this file has the details."""
+in both programs. Then a client per offer of position encodings opens
+encodings.goose and checks its columns are UTF-8 bytes where it offered
+those, else UTF-16 units. Each server is seen out. The row of
+docs/testing.md on this file has the details."""
 import json
 import re
+import shutil
 import subprocess
+import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 import toolchain as tc
@@ -31,15 +36,18 @@ REFRESHED = ("codeLens", "semanticTokens", "inlayHint")
 
 
 def uri_of(path):
+    """A path's URI as the server spells one (UriOfPath in src/lsp_rpc.h):
+    the drive letter in lower case, and everything but unreserved characters
+    escaped, so a `#` or a space in the path matches its replies."""
     p = Path(path).resolve().as_posix()
     if re.match(r"^[A-Za-z]:/", p):
-        p = p[0].lower() + "%3A" + p[2:]
-    return "file:///" + p.lstrip("/")
+        p = p[0].lower() + p[1:]
+    return "file:///" + urllib.parse.quote(p.lstrip("/"), safe="/")
 
 
 class Client:
-    def __init__(self, exe, cwd):
-        self.p = subprocess.Popen([exe, "lsp"], cwd=cwd, stdin=subprocess.PIPE,
+    def __init__(self, exe, cwd, args=()):
+        self.p = subprocess.Popen([exe, "lsp", *args], cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.seq = 0
         self.pending = []    # Notifications read while waiting for a reply.
@@ -139,8 +147,231 @@ class Client:
                            f"{json.dumps(last, indent=1)[:2000]}")
 
 
+def check_builtin_docs_sync(repo):
+    """Checks src/builtins.h builtindocs against docs/reference.md and docs/goose_spec.md §12."""
+    builtins_text = (repo / "src" / "builtins.h").read_text(encoding="utf-8")
+    ref_text = (repo / "docs" / "reference.md").read_text(encoding="utf-8")
+    spec_text = (repo / "docs" / "goose_spec.md").read_text(encoding="utf-8")
+
+    m_macro = re.search(r"#define BUILTINS\s*\\\n(.*?)\n\nenum BuiltinKind", builtins_text, re.S)
+    if not m_macro:
+        raise RuntimeError("cannot find BUILTINS macro in src/builtins.h")
+    defs = {}
+    for line in m_macro.group(1).splitlines():
+        m = re.match(r'\s*F\(\s*(\w+)\s*,\s*"([^"]+)"\s*,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,\s*([^)\\]+)', line)
+        if m:
+            kind, name, flags = m.groups()
+            defs[kind] = (name, flags.strip())
+
+    m_docs = re.search(r"builtindocs\[\]\s*=\s*\{\n(.*?)\n\};", builtins_text, re.S)
+    if not m_docs:
+        raise RuntimeError("cannot find builtindocs[] in src/builtins.h")
+
+    def parse_cpp_str(raw):
+        return raw.replace('\\"', '"').replace("\\n", "\n")
+
+    def parse_sig(sig, member_recv=None):
+        sig = sig.strip().replace("…", "...")
+        rets = ""
+        if " -> " in sig:
+            sig, rets = sig.split(" -> ", 1)
+            rets = rets.strip()
+        if "(" not in sig:
+            # Property access like .len -> i64
+            name = sig.lstrip(".")
+            return name, None, rets
+        head, rest = sig.split("(", 1)
+        params_raw = rest.rsplit(")", 1)[0].strip()
+        tyargs = ""
+        if "<" in head:
+            head, tyargs = head.split("<", 1)
+            tyargs = "<" + tyargs
+        if "." in head:
+            recv, name = head.split(".", 1)
+            recv = recv.strip() or member_recv
+        else:
+            recv, name = None, head.strip()
+        raw_parts = [p.strip() for p in params_raw.split(",")] if params_raw else []
+        # Expand optional `x?` and normalize prose variadics (`a, b, ...` -> `values...`, `x, ...` -> `x...`).
+        variants = [[]]
+        i = 0
+        while i < len(raw_parts):
+            p = raw_parts[i]
+            if i + 2 == len(raw_parts) - 1 and raw_parts[i] == "a" and raw_parts[i + 1] == "b" and raw_parts[i + 2] == "...":
+                for v in variants:
+                    v.append("values...")
+                break
+            if i + 1 == len(raw_parts) - 1 and raw_parts[i + 1] == "...":
+                for v in variants:
+                    v.append(p + "...")
+                break
+            if p.endswith("?"):
+                base = p[:-1]
+                variants = variants + [v + [base] for v in variants]
+            else:
+                for v in variants:
+                    v.append(p)
+            i += 1
+        forms = []
+        for plist in variants:
+            norm = []
+            if recv is not None:
+                norm.append((recv, ""))
+            for p in plist:
+                variadic = p.endswith("...")
+                left, _, ptype = p.partition(":")
+                pname = left.removesuffix("...").strip()
+                norm.append((pname + ("..." if variadic else ""), ptype.removesuffix("...").strip()))
+            forms.append((tyargs, tuple(norm), rets))
+        return name, forms, ""
+
+    cpp_docs = {}
+    cpp_text_docs = {}
+    for line in m_docs.group(1).splitlines():
+        m = re.match(r'\s*\{\s*(\w+)\s*,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\},', line)
+        if not m:
+            continue
+        kind, forms_raw, doc_raw = m.groups()
+        name, flags = defs[kind]
+        forms_str = parse_cpp_str(forms_raw)
+        cpp_text_docs[name] = parse_cpp_str(doc_raw)
+        if "BF_PROPERTY" in flags:
+            cpp_docs[name] = ("property", [])
+        else:
+            parsed = []
+            for f in forms_str.split("\n"):
+                fn, fforms, _ = parse_sig(f)
+                if fn != name:
+                    raise RuntimeError(f"builtindocs name mismatch for {kind}: {fn} != {name}")
+                parsed.extend(fforms)
+            cpp_docs[name] = ("fn", parsed)
+
+    if set(cpp_docs) != {n for n, _ in defs.values()}:
+        raise RuntimeError(f"builtindocs set mismatch: {set(cpp_docs) ^ {n for n, _ in defs.values()}}")
+    if "shrink" not in cpp_text_docs["resize"].lower():
+        raise RuntimeError(f"resize doc must reflect shrink-only 2-arg form: {cpp_text_docs['resize']}")
+
+    def section_block(text, start_pat, end_pat):
+        m = re.search(start_pat + r"(.*?)" + end_pat, text, re.S)
+        if not m:
+            raise RuntimeError(f"cannot find section: {start_pat}")
+        return m.group(1)
+
+    def table_entries(block, member_recv=None, share_row_ret=False):
+        entries = {}
+        in_table = False
+        for line in block.splitlines():
+            if line.startswith("|---"):
+                in_table = True
+                continue
+            if in_table:
+                if not line.startswith("|"):
+                    in_table = False
+                    continue
+                col0 = line.split("|")[1]
+                codes = re.findall(r"`([^`]+)`", col0)
+                row_ret = ""
+                if share_row_ret and " or " in col0 and " -> " in col0:
+                    row_ret = col0.rsplit(" -> ", 1)[1].rstrip("` ").strip()
+                for code in codes:
+                    if code.endswith("(...)"):
+                        continue
+                    if row_ret and " -> " not in code:
+                        code = f"{code} -> {row_ret}"
+                    name, forms, prop_ret = parse_sig(code, member_recv=member_recv)
+                    if forms is None:
+                        entries[name] = ("property", prop_ret)
+                    else:
+                        entries.setdefault(name, ("fn", []))[1].extend(forms)
+        return entries
+
+    ref_members = table_entries(section_block(ref_text, r"### Members\n", r"\n### "), member_recv="a")
+    pools = section_block(ref_text, r"## 14\. Reusable pools\n", r"\n## ")
+    # The linear operations tabled there are the library's, written in Goose, and no builtins.
+    pools = re.sub(r"\n### Linear handles\n.*?(?=\n### |\Z)", "\n", pools, flags=re.S)
+    ref_pools = table_entries(pools, member_recv="a")
+    ref_threads = table_entries(section_block(ref_text, r"## 22\. Threads\n", r"\n---"))
+    ref_serial = table_entries(section_block(ref_text, r"## 23\. Serialization\n", r"\n---"))
+    sec25 = section_block(ref_text, r"## 25\. Builtins\n", r"\n---")
+    ref_sec25 = table_entries(sec25)
+
+    spec_sec12 = section_block(spec_text, r"## 12\. Builtins, the standard library, and what v1 leaves out\n", r"\nFor serialization,")
+    spec_fns = table_entries(section_block(spec_sec12, r"The language's own functions:\n", r"\nAnd the array members"), share_row_ret=True)
+    spec_members = table_entries(section_block(spec_sec12, r"And the array members.*?:\n", r"\Z"), member_recv="a")
+    spec_all = {**spec_fns, **spec_members}
+
+    canonical = {}
+    for tbl in (ref_members, ref_pools, ref_threads, ref_serial):
+        canonical.update(tbl)
+    for name in ("print", "str", "format", "assert", "abort", "exit", "copy", "default",
+                 "take", "replace", "resume", "result", "embed_file", "embed_shader", "src_file",
+                 "src_line"):
+        if name not in ref_sec25:
+            raise RuntimeError(f"reference.md §25 missing {name}")
+        canonical[name] = ref_sec25[name]
+
+    for name in cpp_docs:
+        if not re.search(rf"\b{re.escape(name)}\b", sec25):
+            raise RuntimeError(f"reference.md §25 fails to mention builtin {name}")
+    if set(canonical) != set(cpp_docs):
+        raise RuntimeError(f"reference.md tables vs builtins.h mismatch: {set(canonical) ^ set(cpp_docs)}")
+    if set(spec_all) != set(cpp_docs):
+        raise RuntimeError(f"goose_spec.md §12 vs builtins.h mismatch: {set(spec_all) ^ set(cpp_docs)}")
+
+    # Parameters whose runtime acceptance is polymorphic / CheckByteOut and must stay untyped.
+    must_be_untyped = {
+        ("print", 0), ("str", 0), ("format", 0), ("format", 1), ("assert", 0),
+        ("thread_spawn", 0), ("thread_spawn", 1), ("thread_spawn_contained", 0), ("thread_spawn_contained", 1),
+        ("thread_wait", 1), ("to_bytes", 0), ("to_bytes", 1), ("bytes_of", 0), ("append", 1),
+    } | {(n, 0) for n, fl in defs.values() if "BF_MEMBER" in fl and "BF_PROPERTY" not in fl and n != "move_from"}
+
+    def normalize_doc_forms(name, forms, strip_types=True, spec_fallback=None):
+        out = []
+        for tyargs, params, rets in forms:
+            if name == "move_from" and tuple(p for p, _ in params) == ("a", "src"):
+                params = (("dst", params[0][1]), params[1])
+            if name == "from_bytes":
+                tyargs = tyargs.replace("T[>..]", "A")
+                rets = rets.replace("T[>..]", "A")
+            if spec_fallback and name in spec_fallback:
+                rets = spec_fallback[name]
+            if strip_types:
+                params = tuple((p, "") for p, _ in params)
+            out.append((tyargs, params, rets))
+        return sorted(out)
+
+    spec_ret_only = {n: spec_all[n][1][0][2] for n in ("embed_file", "src_file", "src_line")}
+    for name, (kind, c_forms) in cpp_docs.items():
+        r_kind, r_forms = canonical[name]
+        s_kind, s_forms = spec_all[name]
+        if kind == "property":
+            if r_kind != "property" or r_forms != "i64" or s_kind != "property" or s_forms != "i64":
+                raise RuntimeError(f"property mismatch for {name}: ref={r_kind}:{r_forms}, spec={s_kind}:{s_forms}")
+            continue
+        for _ty, params, _ret in c_forms:
+            for idx, (_pn, pt) in enumerate(params):
+                if (name, idx) in must_be_untyped and pt:
+                    raise RuntimeError(f"{name} param {idx} must be untyped in builtindocs, got {pt!r}")
+        norm_c_untyped = normalize_doc_forms(name, c_forms, strip_types=True)
+        norm_s_untyped = normalize_doc_forms(name, s_forms, strip_types=True)
+        if norm_s_untyped != norm_c_untyped:
+            raise RuntimeError(f"builtin spec drift for {name}:\n  builtins.h:   {norm_c_untyped}\n  goose_spec:   {norm_s_untyped}")
+        if name != "embed_shader":
+            norm_r_untyped = normalize_doc_forms(name, r_forms, strip_types=True, spec_fallback=spec_ret_only)
+            if norm_r_untyped != norm_c_untyped:
+                raise RuntimeError(f"builtin reference drift for {name}:\n  builtins.h:   {norm_c_untyped}\n  reference.md: {norm_r_untyped}")
+        # Whenever reference.md or spec states a parameter type (e.g. abort(msg: u8[:]), exit(code: i64), from_bytes(b: u8[:])), verify exact match.
+        for doc_src, d_forms in (("reference.md", r_forms), ("goose_spec.md", s_forms)):
+            for d_ty, d_params, _ in d_forms:
+                for c_ty, c_params, _ in c_forms:
+                    if len(d_params) == len(c_params):
+                        for idx, ((dp, dt), (cp, ct)) in enumerate(zip(d_params, c_params)):
+                            if dt and dt != ct:
+                                raise RuntimeError(f"{name} param {idx} ({cp}) type drift vs {doc_src}: {ct!r} != {dt!r}")
+
 def check_lsp_protocol(exe, base):
     """Raises RuntimeError on a failure."""
+    check_builtin_docs_sync(HERE.parent)
     base = Path(base).resolve()
     base.mkdir(parents=True, exist_ok=True)
     code, out, err = tc.run_capture([exe, "lsp", "--probe"])
@@ -205,6 +436,18 @@ def check_lsp_protocol(exe, base):
                 got = client.request("textDocument/hover", {**doc, "position": position(pos)})
                 if not got or json.loads(want) not in got["contents"]["value"]:
                     fail(f"hover {pos} lacks {want}", got)
+            elif kind == "hoverrange":
+                # `hoverrange L:C L2:C2-L3:C3`: the range the hover answers for.
+                pos, span = rest.split()
+                a_, b_ = span.split("-")
+                got = client.request("textDocument/hover", {**doc, "position": position(pos)})
+                if not got or got.get("range") != {"start": position(a_), "end": position(b_)}:
+                    fail(f"hover {pos} is not for {span}", got)
+            elif kind == "nohover":
+                # `nohover L:C`: nothing to say there (an index, an operator).
+                got = client.request("textDocument/hover", {**doc, "position": position(rest.strip())})
+                if got:
+                    fail(f"hover {rest.strip()} is not none", got)
             elif kind == "definition":
                 # `-> none`: a name that resolves to no declaration.
                 pos, _, target = rest.split(" ", 2)
@@ -229,15 +472,29 @@ def check_lsp_protocol(exe, base):
                 if not any(s["name"] == name and s["kind"] == kinds[symkind] for s in got or []):
                     fail(f"symbol {name} ({symkind})", got)
             elif kind == "signature":
-                pos, want, active = re.match(r'(\S+) "(.*)" (\d+)$', rest).groups()
+                if rest.endswith(" none"):
+                    pos = rest[:-5]
+                    got = client.request("textDocument/signatureHelp", {**doc, "position": position(pos)})
+                    if got:
+                        fail(f"signature {pos} is not none", got)
+                    continue
+                pos, want, active, param_label, only = re.match(
+                    r'(\S+) "([^"]*)" (\d+)(?: "([^"]*)")?( only)?$', rest).groups()
                 got = client.request("textDocument/signatureHelp", {**doc, "position": position(pos)})
                 if (not got or got["signatures"][got["activeSignature"]]["label"] != want or
-                        got["activeParameter"] != int(active)):
+                        got["activeParameter"] != int(active) or (only and len(got["signatures"]) != 1)):
                     fail(f"signature {pos}", got)
+                if param_label is not None:
+                    sig = got["signatures"][got["activeSignature"]]
+                    if (got["activeParameter"] >= len(sig["parameters"]) or
+                            sig["parameters"][got["activeParameter"]]["label"] != param_label or
+                            not sig.get("documentation", {}).get("value")):
+                        fail(f"signature {pos} param {param_label}", got)
             elif kind == "complete":
-                # `has NAME` / `lacks NAME`: labels; optional text checks detail.
+                # `has NAME` / `lacks NAME`: labels; optional text checks detail and doc.
                 # `inserts NAME`: the item inserts that spelling, as a client would.
-                pos, mode, name, detail = re.match(r'(\S+) (has|lacks|inserts) (\S+)(?: "(.*)")?$', rest).groups()
+                pos, mode, name, detail, doc_sub = re.match(
+                    r'(\S+) (has|lacks|inserts) (\S+)(?: "([^"]*)")?(?: "([^"]*)")?$', rest).groups()
                 got = client.request("textDocument/completion", {**doc, "position": position(pos)})
                 items = {item["label"]: item for item in (got or {}).get("items", [])}
                 if mode == "inserts":
@@ -249,12 +506,15 @@ def check_lsp_protocol(exe, base):
                     fail(f"completion {pos} {mode} {name}", sorted(items))
                 if detail and detail not in items[name].get("detail", ""):
                     fail(f"completion {pos} {name}'s detail lacks {detail}", items[name])
+                if doc_sub and doc_sub not in items[name].get("documentation", {}).get("value", ""):
+                    fail(f"completion {pos} {name}'s documentation lacks {doc_sub}", items[name])
             elif kind == "token":
-                # `none`: no token at the place.
+                # `none`: no token at the place; `type+mod1+mod2` or `type+none` checks modifiers too.
                 pos, want = rest.split()
                 got = client.request("textDocument/semanticTokens/full", doc)
                 legend = ["namespace", "type", "struct", "enum", "enumMember", "typeParameter",
                           "parameter", "variable", "property", "function", "method"]
+                mod_legend = ["declaration", "readonly", "defaultLibrary"]
                 data = got["data"]
                 tokens = {}
                 line = char = 0
@@ -262,10 +522,17 @@ def check_lsp_protocol(exe, base):
                     dline, dchar, length, ttype, mods = data[i:i + 5]
                     line += dline
                     char = char + dchar if dline == 0 else dchar
-                    tokens[(line, char)] = legend[ttype]
+                    tokens[(line, char)] = (legend[ttype], [mod_legend[b] for b in range(3) if mods & (1 << b)])
                 p = position(pos)
-                if tokens.get((p["line"], p["character"]), "none") != want:
-                    fail(f"token {pos} is not {want}", {"at": p, "got": tokens.get((p["line"], p["character"]))})
+                tok = tokens.get((p["line"], p["character"]))
+                if not tok:
+                    got_tok = "none"
+                elif "+" in want:
+                    got_tok = "+".join([tok[0]] + (tok[1] or ["none"]))
+                else:
+                    got_tok = tok[0]
+                if got_tok != want:
+                    fail(f"token {pos} is not {want}", {"at": p, "got": tok})
             elif kind == "references":
                 pos, want = rest.split()
                 got = client.request("textDocument/references",
@@ -366,6 +633,73 @@ def check_lsp_protocol(exe, base):
                              for inner, outer in zip(chain, chain[1:]))
                 if {"start": position(s), "end": position(e)} not in chain or not nested:
                     fail(f"selection {pos} lacks {want}", got)
+            elif kind == "highlight":
+                # `highlight L:C N`: N highlights of the name at the position,
+                # each spelling that name, the declaration's a write.
+                # `highlight L:C N W`: and W of them writes (the declaration
+                # and assignments); without W, at most the declaration.
+                pos, want, *writes = rest.split()
+                p = position(pos)
+                got = client.request("textDocument/documentHighlight", {**doc, "position": p})
+                # The name around the position, or just before it.
+                ltext, ch = lines[p["line"]], p["character"]
+                while ch > 0 and (ch >= len(ltext) or not re.match(r"\w", ltext[ch])) and re.match(r"\w", ltext[ch - 1]):
+                    ch -= 1
+                while ch > 0 and re.match(r"\w", ltext[ch - 1]):
+                    ch -= 1
+                leaf = re.match(r"\w+", ltext[ch:]).group()
+                nwrites = sum(h["kind"] == 3 for h in got or [])
+                if (len(got or []) != int(want) or any(text_at(h["range"]) != leaf for h in got) or
+                        (nwrites != int(writes[0]) if writes else nwrites > 1)):
+                    fail(f"highlight {pos} is not {want} of {leaf}", got)
+            elif kind == "typedef":
+                # `typedef L:C -> L:C` (in this file) or `-> none`.
+                pos, _, target = rest.split()
+                got = client.request("textDocument/typeDefinition", {**doc, "position": position(pos)})
+                if target == "none":
+                    if got:
+                        fail(f"type definition {pos} is not none", got)
+                elif not got or got["uri"].lower() != uri.lower() or got["range"]["start"] != position(target):
+                    fail(f"type definition {pos} is not at {target}", got)
+            elif kind == "prepare":
+                # `prepare L:C NAME`: the range of NAME, with it as the
+                # placeholder; `prepare L:C error`: refused.
+                pos, want = rest.split()
+                m = client.request("textDocument/prepareRename", {**doc, "position": position(pos)}, raw=True)
+                if want == "error":
+                    if "error" not in m:
+                        fail(f"prepare rename {pos} was not refused", m)
+                    continue
+                r = m.get("result")
+                if not r or r["placeholder"] != want or text_at(r["range"]) != want:
+                    fail(f"prepare rename {pos} is not {want}", m)
+            elif kind == "action":
+                # `action L "TITLE" -> "LINE"`: the published diagnostic on line L
+                # has a quick fix titled TITLE, which makes line L read LINE;
+                # `action L none`: it has none.
+                m2 = re.match(r'(\d+) (?:none|"([^"]*)" -> "(.*)")$', rest)
+                at, title, after = int(m2.group(1)), m2.group(2), m2.group(3)
+                ds = [d for d in diags if d["range"]["start"]["line"] == at - 1]
+                if len(ds) != 1:
+                    fail(f"action {at}: not one diagnostic on the line", diags)
+                got = client.request("textDocument/codeAction", {**doc, "range": ds[0]["range"],
+                                                                "context": {"diagnostics": ds, "only": ["quickfix"]}})
+                if title is None:
+                    if got:
+                        fail(f"action {at} is not none", got)
+                    continue
+                act = next((a for a in got or [] if a["title"] == title and a["kind"] == "quickfix"), None)
+                if not act or act["diagnostics"] != ds:
+                    fail(f"action {at} lacks {title}", got)
+                edits = act["edit"]["changes"].get(uri, act["edit"]["changes"].get(uri.lower(), []))
+                line_text = lines[at - 1]
+                for e in sorted(edits, key=lambda e: -e["range"]["start"]["character"]):
+                    if e["range"]["start"]["line"] != at - 1 or e["range"]["end"]["line"] != at - 1:
+                        fail(f"action {at} edits another line", act)
+                    s_, e_ = e["range"]["start"]["character"], e["range"]["end"]["character"]
+                    line_text = line_text[:s_] + e["newText"] + line_text[e_:]
+                if line_text != after:
+                    fail(f"action {at} {title} makes {line_text!r}, not {after!r}", act)
             else:
                 raise RuntimeError(f"lsp: unknown query {kind} in {path.name}")
         got = sorted(d["range"]["start"]["line"] + 1 for d in diags if d["severity"] == 1)
@@ -460,6 +794,16 @@ def check_lsp_protocol(exe, base):
     ufcs = fixtures / "ufcs_ns.goose"
     utext = ufcs.read_text(encoding="utf-8")
     queries(ufcs, utext, open_fixture(ufcs, utext))
+    # Names spelled through a namespace alias, `g::x` for geo::x: the
+    # occurrence is the spelling as written, not the name it is read as.
+    alias = fixtures / "ns_alias.goose"
+    atext = alias.read_text(encoding="utf-8")
+    queries(alias, atext, open_fixture(alias, atext))
+    # Globals named where only a constant can stand, or as the array of a
+    # type, which the check reads off their declarations.
+    constants = fixtures / "constant_names.goose"
+    cntext = constants.read_text(encoding="utf-8")
+    queries(constants, cntext, open_fixture(constants, cntext))
 
     # Statements with errors inside the braces of a struct literal or a
     # match they opened: each published where it is, and nothing after
@@ -485,6 +829,17 @@ def check_lsp_protocol(exe, base):
                      HERE / "errors_tc" / "recovery" / "exemplar_unchecked.goose"):
         etext = exemplar.read_text(encoding="utf-8")
         queries(exemplar, etext, open_fixture(exemplar, etext))
+    # Builtin functions and array properties: hover, definition, signature help,
+    # completion, semantic tokens, and inlay hints.
+    builtins = fixtures / "builtins.goose"
+    buitext = builtins.read_text(encoding="utf-8")
+    queries(builtins, buitext, open_fixture(builtins, buitext))
+    check_editor_features(client, fixtures, open_fixture, queries, fail)
+    # Constant initializer hover values: checker-folded numbers, bool/string
+    # literals, let/const keywords, refwrite suppression, and clone agreement.
+    const_hover = fixtures / "const_hover.goose"
+    chtext = const_hover.read_text(encoding="utf-8")
+    queries(const_hover, chtext, open_fixture(const_hover, chtext))
 
     # Roots as files open and close (docs/design/language_server.md §4),
     # judged by the diagnostics an editor has once a request has had the
@@ -542,7 +897,10 @@ def check_lsp_protocol(exe, base):
         starts = [0]
         for line in lines:
             starts.append(starts[-1] + len(line) + 1)
-        offset = lambda pos: min(starts[pos["line"]] + pos["character"], len(text))
+        def offset(pos):
+            line = pos["line"]
+            prefix = (lines[line] if line < len(lines) else "").encode("utf-16-le")[:pos["character"] * 2]
+            return min(starts[line] + len(prefix.decode("utf-16-le")), len(text))
         for e in sorted(edits, key=lambda e: offset(e["range"]["start"]), reverse=True):
             text = text[:offset(e["range"]["start"])] + e["newText"] + text[offset(e["range"]["end"]):]
         return text
@@ -572,6 +930,16 @@ def check_lsp_protocol(exe, base):
     close_doc(unsaved)
     if fmt() is not None:
         fail("formatting a document that is not open", fmt())
+
+    # A lone surrogate is one UTF-16 unit, as is the escape after it, which
+    # json.dumps writes as é and which is no low surrogate to pair with.
+    surrogates = fixtures / "lone_surrogate.goose"
+    line = '    let s = "\ud800é"; let y: i64 = true;'
+    diags = open_fixture(surrogates, "fn main() {\n" + line + "\n}\n")
+    col = len(line[:line.index("true")].encode("utf-16-le", "surrogatepass")) // 2
+    if [d["range"]["start"]["character"] for d in diags] != [col]:
+        fail(f"a diagnostic after a lone surrogate is not at column {col}", diags)
+    close_doc(surrogates)
 
     client.request("shutdown", None)
     client.send("exit", request=False)
@@ -620,8 +988,459 @@ def check_lsp_protocol(exe, base):
             ("incoming 8:4", callers("8:4"), ["two_shared.goose:apply@13"])):
         if got != want:
             fail(f"two entry files: {what} are not {want}", got)
+    safety = base / "rename_safety.goose"
+    source = ("import std;\nfn main() {\n"
+              "    /* 🪿 */ let first = 1; let second = 2;\n"
+              "    fn inner(value) { let stop: i64 = value; return capture_name; }\n"
+              "    print(first + second);\n}\n"
+              "fn unrelated(value) { let stop: i64 = value; return q; }\n")
+    safety.write_text(source, encoding="utf-8")
+    two.send("textDocument/didClose", sdoc, request=False)
+    two.send("workspace/didChangeConfiguration", {"settings": {"goose": {"entryFiles": [str(safety)]}}}, request=False)
+    body, uri = "// unsaved\n" + source, uri_of(safety)
+    two.send("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "goose", "version": 1, "text": body}}, request=False)
+    if two.diagnostics_for(uri):
+        fail("rename safety fixture has diagnostics", two.published.get(uri.lower()))
+    before = body[:body.index("first")]
+    params = {"textDocument": {"uri": uri}, "position": {
+        "line": before.count("\n"), "character": len(before.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}}
+    for name in ("second", "capture_name", "q"):
+        result = two.request("textDocument/rename", {**params, "newName": name}, raw=True)
+        if (result.get("error", {}).get("code") != -32803 or
+                "already used at" not in result.get("error", {}).get("message", "")):
+            fail(f"colliding rename to {name} was not refused with its location", result)
+    result = two.request("textDocument/rename", {**params, "newName": "renamed_value"})
+    edits = result.get("changes", {}).get(uri, [])
+    if len(edits) != 2:
+        fail("safe Unicode-position rename has wrong edits", result)
+    renamed_body = apply(body, edits)
+    before = body[:body.index("unrelated")]
+    function_params = {"textDocument": {"uri": uri}, "position": {
+        "line": before.count("\n"), "character": len(before.rsplit("\n", 1)[-1].encode("utf-16-le")) // 2}}
+    result = two.request("textDocument/rename", {**function_params, "newName": "x"})
+    function_body = apply(body, result.get("changes", {}).get(uri, []))
+    if function_body != body.replace("fn unrelated(", "fn x("):
+        fail("function rename to a stdlib parameter name has wrong edits", result)
+    result = two.request("textDocument/rename", {**function_params, "newName": "abs"}, raw=True)
+    if result.get("error", {}).get("code") != -32803:
+        fail("function rename to a stdlib declaration was not refused", result)
+    for candidate, expected in ((body, "3\n"), (body.replace("first", "second"), "4\n"),
+                               (renamed_body, "3\n"), (function_body, "3\n")):
+        safety.write_text(candidate, encoding="utf-8")
+        code, out, err = tc.run_capture([exe, "run", str(safety), "--offline"])
+        if code or out != expected:
+            fail("rename runtime output", {"exit": code, "out": out, "err": err, "expected": expected})
     two.request("shutdown", None)
     two.send("exit", request=False)
     code = two.p.wait(timeout=30)
     if code != 0:
         raise RuntimeError(f"goose lsp exited with {code}:\n{tc.decode(two.p.stderr.read())}")
+    check_buffer_imports(exe, base / "buffer_imports")
+    check_position_encodings(exe, fixtures, fail)
+
+
+def check_import_hovers(client, fixtures, fail):
+    """Import hovers: a user module named like a standard library one
+    (`json`) shows its own leading comment; an import split across lines
+    answers for the name alone; and a module's hover has the first paragraph
+    of its leading comment, not the rest, with a server whose standard
+    library is a scratch one."""
+    main = fixtures / "hover_module" / "main.goose"
+    text = main.read_text(encoding="utf-8")
+    uri = uri_of(main)
+    client.send("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "goose", "version": 1,
+                                                          "text": text}}, request=False)
+    client.diagnostics_for(uri)
+    doc = {"textDocument": {"uri": uri}}
+    lines = text.split("\n")
+    jl = next(i for i, l in enumerate(lines) if l.startswith("import .json"))
+    got = client.request("textDocument/hover", {**doc, "position": {"line": jl, "character": 9}})
+    value = got["contents"]["value"] if got else ""
+    if "My own json module" not in value or "RFC 8259" in value or "parse_it" not in value:
+        fail("hover of a user module named json", got)
+    sl = next(i for i, l in enumerate(lines) if l.strip() == "std;")
+    got = client.request("textDocument/hover", {**doc, "position": {"line": sl, "character": 5}})
+    want = {"start": {"line": sl, "character": 4}, "end": {"line": sl, "character": 7}}
+    if not got or got.get("range") != want:
+        fail("hover range of an import split across lines", got)
+    client.send("textDocument/didClose", {"textDocument": {"uri": uri}}, request=False)
+
+    scratch = Path(tempfile.mkdtemp(prefix="goose-lsp-import-"))
+    try:
+        (scratch / "stdlib").mkdir()
+        (scratch / "proj").mkdir()
+        (scratch / "stdlib" / "mymod.goose").write_text(
+            "// Comment of mymod,\n// on two lines.\n//\n// Its details.\n\nfn mine() -> i64 { 1 }\n")
+        prog = scratch / "proj" / "main.goose"
+        ptext = "import mymod;\n\nfn main() { print(mine()); }\n"
+        prog.write_text(ptext)
+        other = Client(client.p.args[0], scratch, ["--stdlib", str(scratch / "stdlib")])
+        try:
+            other.request("initialize", {"processId": None, "rootUri": uri_of(scratch), "capabilities": {}})
+            other.send("initialized", {}, request=False)
+            puri = uri_of(prog)
+            other.send("textDocument/didOpen", {"textDocument": {"uri": puri, "languageId": "goose", "version": 1,
+                                                                 "text": ptext}}, request=False)
+            other.diagnostics_for(puri)
+            pdoc = {"textDocument": {"uri": puri}, "position": {"line": 0, "character": 8}}
+            got = other.request("textDocument/hover", pdoc)
+            value = got["contents"]["value"] if got else ""
+            if "Comment of mymod, on two lines." not in value or "Its details" in value or "`mine`" not in value:
+                fail("hover of a module: its leading comment's first paragraph", got)
+            other.request("shutdown", None)
+            other.send("exit", request=False)
+        finally:
+            try:
+                other.p.wait(timeout=10)
+            except Exception:
+                other.p.kill()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def check_builtin_type_hovers(client, fixtures, fail):
+    """The hover texts of the builtin types and type suffixes, written in the
+    server rather than read from the spec, checked against it: each integer
+    type's range is the one its width gives, and every section a text cites
+    (`§3.1`) is a heading of docs/goose_spec.md."""
+    spec = (fixtures.parent.parent / "docs" / "goose_spec.md").read_text(encoding="utf-8")
+    sections = set(re.findall(r"^#{2,4} (\d+(?:\.\d+)*)\b", spec, re.MULTILINE))
+    lines = ["fn f<T>(a: T[:], b: T?, c: T&) -> i64 { 0 }"]
+    probes = []
+    for t in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "varint"):
+        probes.append((len(lines), 4, t))
+        lines.append(f"let {t[0]}_{t}: {t} = 0;" if t not in ("bool", "varint") else f"// {t}")
+    suffixes = ["[]", "[4]", "[..4]", "[..]", "[>..]", "[>..<]", "[u16]", "[:]", "&", "?"]
+    for sfx in suffixes:
+        probes.append((len(lines), len("struct P { x: i64 } fn g(p: P"), sfx))
+        lines.append(f"struct P{len(lines)} {{ x: i64 }} fn g{len(lines)}(p: P{len(lines)}{sfx}) {{ }}")
+    # The same suffixes after a builtin scalar, whose name ends right
+    # before them.
+    scalarprobes = []
+    for sfx in suffixes:
+        scalarprobes.append((len(lines), sfx))
+        lines.append(f"fn h{len(lines)}(p: u8{sfx}) {{ }}")
+    # The scalar names alone: as types in a signature.
+    text = "\n".join(lines) + "\n"
+    path = fixtures / "hover_builtin_spec.goose"
+    uri = uri_of(path)
+    client.send("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "goose", "version": 1,
+                                                          "text": text}}, request=False)
+    client.diagnostics_for(uri)
+    doc = {"textDocument": {"uri": uri}}
+
+    def hover_at(line, ch):
+        got = client.request("textDocument/hover", {**doc, "position": {"line": line, "character": ch}})
+        return got["contents"]["value"] if got else ""
+    texts = []
+    for line, _, t in probes:
+        ltext = lines[line]
+        if t in ("bool", "varint") or t.startswith(("[", "&", "?")):
+            continue
+        got = hover_at(line, ltext.index(": " + t) + 2)
+        texts.append(got)
+        bits = int(t[1:])
+        lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if t[0] == "i" else (0, (1 << bits) - 1)
+        if t[0] in "iu" and (f"`{lo}`" not in got or f"`{hi}`" not in got):
+            fail(f"hover of {t} gives its range {lo} to {hi}", got)
+        if t[0] == "f" and f"type {t}" not in got:
+            fail(f"hover of {t}", got)
+    for line, ch, sfx in probes:
+        if not sfx.startswith(("[", "&", "?")):
+            continue
+        ltext = lines[line]
+        got = hover_at(line, ltext.index("(p: ") + 4 + len(f"P{line}"))
+        if f"type P{line}{sfx}" not in got:
+            fail(f"hover of the suffix {sfx}", got)
+        texts.append(got)
+    for line, sfx in scalarprobes:
+        ltext = lines[line]
+        for k in range(len(sfx)):
+            if sfx[k].isalnum():
+                continue   # A name in it (`[u16]`'s `u16`) is that name's hover.
+            got = hover_at(line, ltext.index("(p: u8") + 6 + k)
+            if f"type u8{sfx}" not in got:
+                fail(f"hover of the suffix {sfx} of u8, at its character {k}", got)
+    for got in texts:
+        for cited in re.findall(r"§(\d+(?:\.\d+)*)", got):
+            if cited not in sections:
+                fail(f"hover cites §{cited}, which docs/goose_spec.md has no heading for", got)
+    client.send("textDocument/didClose", {"textDocument": {"uri": uri}}, request=False)
+
+
+def check_editor_features(client, fixtures, open_fixture, queries, fail):
+    """Document highlights, type definitions, prepare rename and quick fixes
+    (the queries of editor.goose and the editor_unknown fixtures); the fix-all
+    action; and formatting of a range and on a keystroke, which change only
+    the lines asked about."""
+    editor = fixtures / "editor.goose"
+    etext = editor.read_text(encoding="utf-8")
+    uri = uri_of(editor)
+    doc = {"textDocument": {"uri": uri}}
+    queries(editor, etext, open_fixture(editor, etext))
+    for name in ("editor_highlight_writes.goose", "hover_builtin_scalar.goose"):
+        f = fixtures / name
+        ftext = f.read_text(encoding="utf-8")
+        queries(f, ftext, open_fixture(f, ftext))
+    check_import_hovers(client, fixtures, fail)
+    ed = fixtures / "editor_edges.goose"
+    edtext = ed.read_text(encoding="utf-8")
+    queries(ed, edtext, open_fixture(ed, edtext))
+    hbt = fixtures / "hover_builtin_text.goose"
+    hbttext = hbt.read_text(encoding="utf-8")
+    queries(hbt, hbttext, open_fixture(hbt, hbttext))
+    check_builtin_type_hovers(client, fixtures, fail)
+    hb = fixtures / "hover_builtin.goose"
+    hbtext = hb.read_text(encoding="utf-8")
+    queries(hb, hbtext, open_fixture(hb, hbtext))
+    for n in ("", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"):
+        f = fixtures / f"editor_unknown{n}.goose"
+        ftext = f.read_text(encoding="utf-8")
+        queries(f, ftext, open_fixture(f, ftext))
+
+    nowhere = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+    got = client.request("textDocument/codeAction", {**doc, "range": nowhere,
+                                                    "context": {"diagnostics": [], "only": ["source.fixAll"]}})
+    fixall = [a for a in got or [] if a["kind"] == "source.fixAll.goose"]
+    if len(fixall) != 1 or len(fixall[0]["edit"]["changes"][uri]) != 2:
+        fail("fix-all of the redundant &s", got)
+    got = client.request("textDocument/codeAction", {**doc, "range": nowhere,
+                                                    "context": {"diagnostics": [], "only": ["refactor"]}})
+    if got:
+        fail("code actions of a kind not offered", got)
+
+    # Two functions unformatted: a range over the second changes only its
+    # lines, a keystroke on a line only that line.
+    unformatted = "fn a()  ->  i64 {\n  return   1;\n}\n\nfn b()  ->  i64 {\n  return   2;\n}\n"
+    path = fixtures / "editor_unformatted.goose"
+    furi = uri_of(path)
+    client.send("textDocument/didOpen", {"textDocument": {"uri": furi, "languageId": "goose", "version": 1,
+                                                          "text": unformatted}}, request=False)
+    client.diagnostics_for(furi)
+    fdoc = {"textDocument": {"uri": furi}, "options": {"tabSize": 4, "insertSpaces": True}}
+    lines_of = lambda edits: sorted({l for e in edits for l in range(e["range"]["start"]["line"], e["range"]["end"]["line"])})
+    got = client.request("textDocument/rangeFormatting", {**fdoc, "range": {
+        "start": {"line": 4, "character": 0}, "end": {"line": 7, "character": 0}}})
+    if lines_of(got or []) != [4, 5] or "fn b() -> i64 {" not in got[0]["newText"]:
+        fail("range formatting", got)
+    got = client.request("textDocument/onTypeFormatting", {**fdoc, "position": {"line": 1, "character": 13}, "ch": ";"})
+    if lines_of(got or []) != [1] or got[0]["newText"] != "    return 1;\n":
+        fail("on-type formatting", got)
+    got = client.request("textDocument/rangeFormatting", {**fdoc, "range": {
+        "start": {"line": 2, "character": 0}, "end": {"line": 4, "character": 0}}})
+    if got != []:
+        fail("range formatting of formatted lines", got)
+    client.send("textDocument/didClose", {"textDocument": {"uri": furi}}, request=False)
+
+    # The same document with \r\n line endings: every formatting edit keeps
+    # them, for the whole document, a range and a keystroke alike, so the
+    # result never mixes line endings.
+    crlf = unformatted.replace("\n", "\r\n")
+    path = fixtures / "editor_unformatted_crlf.goose"
+    curi = uri_of(path)
+    client.send("textDocument/didOpen", {"textDocument": {"uri": curi, "languageId": "goose", "version": 1,
+                                                          "text": crlf}}, request=False)
+    client.diagnostics_for(curi)
+    cdoc = {"textDocument": {"uri": curi}, "options": {"tabSize": 4, "insertSpaces": True}}
+
+    def apply(text, edits):
+        starts = [0] + [i + 1 for i, ch in enumerate(text) if ch == "\n"]
+        off = lambda p: starts[p["line"]] + p["character"]
+        for e in sorted(edits, key=lambda e: (e["range"]["start"]["line"], e["range"]["start"]["character"]),
+                        reverse=True):
+            text = text[:off(e["range"]["start"])] + e["newText"] + text[off(e["range"]["end"]):]
+        return text
+    for what, method, extra in (
+            ("whole", "textDocument/formatting", {}),
+            ("range", "textDocument/rangeFormatting",
+             {"range": {"start": {"line": 4, "character": 0}, "end": {"line": 7, "character": 0}}}),
+            ("keystroke", "textDocument/onTypeFormatting", {"position": {"line": 1, "character": 13}, "ch": ";"})):
+        got = client.request(method, {**cdoc, **extra}) or []
+        after = apply(crlf, got)
+        if not got or "\n" in after.replace("\r\n", ""):
+            fail(f"{what} formatting of a \\r\\n document", {"edits": got, "after": after})
+    after = apply(crlf, client.request("textDocument/rangeFormatting", {**cdoc, "range": {
+        "start": {"line": 4, "character": 0}, "end": {"line": 7, "character": 0}}}))
+    if "fn b() -> i64 {\r\n    return 2;\r\n}" not in after or "fn a()  ->  i64 {\r\n  return   1;" not in after:
+        fail("range formatting of a \\r\\n document changes only its range", after)
+    client.send("textDocument/didClose", {"textDocument": {"uri": curi}}, request=False)
+
+    # A range next to lines the formatter would join or drop (the blank
+    # lines it collapses): only the range's own line changes. A document
+    # with no final newline: a range on the line before the last leaves the
+    # last alone. Positions past the end, or negative, are no crash: past
+    # the end is the end; a range wholly before the start has no edits.
+    for text, rng, want in (
+            ("fn main() {\n  let a = 1;\n\n\n\n      let b = 2;\n        let c = 3;\n    print(a, b, c);\n}\n",
+             ((5, 0), (6, 0)), {5: "    let b = 2;\n"}),
+            ("fn main() {\n  let a = 1;\n  print(a);\n}", ((1, 0), (2, 0)), {1: "    let a = 1;\n"}),
+            ("fn main() {\n  let a = 1;\n    print(a);\n}\n", ((0, 0), (2147483647, 5)), {1: "    let a = 1;\n"}),
+            ("fn main() {\n  let a = 1;\n    print(a);\n}\n", ((-5, 0), (-1, 0)), {})):
+        path = fixtures / "editor_unformatted_edge.goose"
+        euri = uri_of(path)
+        client.send("textDocument/didOpen", {"textDocument": {"uri": euri, "languageId": "goose", "version": 1,
+                                                              "text": text}}, request=False)
+        client.diagnostics_for(euri)
+        edoc = {"textDocument": {"uri": euri}, "options": {"tabSize": 4, "insertSpaces": True}}
+        got = client.request("textDocument/rangeFormatting", {**edoc, "range": {
+            "start": {"line": rng[0][0], "character": rng[0][1]}, "end": {"line": rng[1][0], "character": rng[1][1]}}},
+            raw=True)
+        edits = got.get("result") or []
+        have = {e["range"]["start"]["line"]: e["newText"] for e in edits}
+        if "error" in got or have != want or any(e["range"]["end"]["line"] != e["range"]["start"]["line"] + 1
+                                                 for e in edits):
+            fail(f"range formatting of {rng} in {text!r}", got)
+        if rng[0][0] >= 0:
+            got = client.request("textDocument/onTypeFormatting", {**edoc, "position": {
+                "line": rng[0][0], "character": rng[0][1]}, "ch": ";"}, raw=True)
+            have = {e["range"]["start"]["line"]: e["newText"] for e in got.get("result") or []}
+            if "error" in got or any(l != rng[0][0] for l in have):
+                fail(f"on-type formatting on line {rng[0][0]} of {text!r}", got)
+        got = client.request("textDocument/onTypeFormatting", {**edoc, "position": {"line": -3, "character": 0},
+                                                               "ch": ";"}, raw=True)
+        if "error" in got or got.get("result"):
+            fail("on-type formatting at a negative line", got)
+        client.send("textDocument/didClose", {"textDocument": {"uri": euri}}, request=False)
+        client.diagnostics_for(euri)
+
+
+
+def check_buffer_imports(exe, base):
+    """Unsaved modules take the same import precedence as saved ones."""
+    base = Path(base).resolve()
+    for case, name in (("plain", "buffer_module"), ("local", "math"), ("blessed", "gfx"),
+                       ("stdlib", "math"), ("empty", "math"), ("package", "buffer_pkg")):
+        directory = base / case
+        directory.mkdir(parents=True, exist_ok=True)
+        root = directory / "main.goose"
+        libdir = directory / "stdlib" if case == "stdlib" else directory
+        libdir.mkdir(exist_ok=True)
+        module = libdir / f"{name}.goose"
+        if module.exists():
+            raise RuntimeError(f"buffer import fixture must not exist on disk: {module}")
+        options = {"entryFiles": [str(root)]}
+        if case == "stdlib":
+            options["stdlib"] = str(libdir)
+        declaration = f"namespace {name};\nfn buffered_value() -> i64 {{ 42 }}\n"
+        text = f"import {name};\nfn main() {{ let value = {name}::buffered_value(); }}\n"
+        if case == "empty":
+            declaration = ""
+            text = f"import {name};\nfn main() {{}}\n"
+        if case == "package":
+            package = directory / "package"
+            package.mkdir(exist_ok=True)
+            (package / f"{name}.goose").write_text(declaration, encoding="utf-8")
+            text = f'import {name} from "./package";\nimport {name};\nfn main() {{}}\n'
+        client = Client(exe, directory)
+        try:
+            client.request("initialize", {"capabilities": {}, "initializationOptions": options})
+            client.send("initialized", {}, request=False)
+            for path, body in ((module, declaration), (root, text)):
+                client.send("textDocument/didOpen", {"textDocument": {
+                    "uri": uri_of(path), "languageId": "goose", "version": 1, "text": body}}, request=False)
+            doc = {"textDocument": {"uri": uri_of(root)}}
+            target = client.request("textDocument/definition", {**doc, "position": {"line": 0, "character": 7}})
+            errors = [d for d in client.published.get(uri_of(root).lower(), []) if d.get("severity") == 1]
+            if case == "package":
+                if not any("is both a file of this package" in d["message"] for d in errors):
+                    raise RuntimeError(f"unsaved package conflict was not diagnosed: {errors}")
+            elif errors or not target or target["uri"].lower() != uri_of(module).lower():
+                raise RuntimeError(f"{case} buffer import: errors={errors}, definition={target}")
+        finally:
+            client.request("shutdown", None)
+            client.send("exit", request=False)
+            code = client.p.wait(timeout=30)
+            if code != 0:
+                raise RuntimeError(f"buffer import server exited with {code}:\n{tc.decode(client.p.stderr.read())}")
+
+
+def check_position_encodings(exe, fixtures, fail):
+    """Position encodings (docs/design/language_server.md §10): a client
+    offering UTF-8 gets byte columns, and one that does not, UTF-16 units,
+    in what it asks and in what it is told. Each client opens
+    encodings.goose, whose names follow characters that differ in the two."""
+    path = fixtures / "encodings.goose"
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    uri = uri_of(path)
+    doc = {"textDocument": {"uri": uri}}
+
+    def line_of(needle):
+        """The 1-based line holding needle."""
+        return next(i + 1 for i, line in enumerate(lines) if needle in line)
+
+    for offered, want in ((None, "utf-16"), (["utf-16"], "utf-16"), (["utf-32"], "utf-16"),
+                          (["utf-8", "utf-16"], "utf-8"), (["utf-32", "utf-16", "utf-8"], "utf-8")):
+        what = f"offering {offered}"
+
+        def col(line, needle, nth=0):
+            """needle's 0-based column on the 1-based line, in the encoding."""
+            at = -1
+            for _ in range(nth + 1):
+                at = lines[line - 1].index(needle, at + 1)
+            prefix = lines[line - 1][:at]
+            return len(prefix.encode()) if want == "utf-8" else len(prefix.encode("utf-16-le")) // 2
+
+        def pos(line, needle, nth=0):
+            return {"line": line - 1, "character": col(line, needle, nth)}
+
+        caps = {} if offered is None else {"general": {"positionEncodings": offered}}
+        client = Client(exe, fixtures)
+        init = client.request("initialize", {"processId": None, "rootUri": uri_of(fixtures), "capabilities": caps,
+                                             "initializationOptions": {"entryFiles": [str(path)]}})
+        got = init["capabilities"].get("positionEncoding")
+        if got != want:
+            fail(f"{what}: the position encoding is not {want}", init["capabilities"])
+        client.send("initialized", {}, request=False)
+        client.send("textDocument/didOpen", {"textDocument": {
+            "uri": uri, "languageId": "goose", "version": 1, "text": text}}, request=False)
+        diags = client.diagnostics_for(uri, lambda d: len(d) > 0)
+
+        # The error at `missing`, after é and 🦆 on its line.
+        bad = line_of("missing")
+        errors = [d for d in diags if d["severity"] == 1]
+        if (len(errors) != 1 or errors[0]["range"]["start"] != pos(bad, "missing") or
+                errors[0]["range"]["end"] != {"line": bad - 1, "character": col(bad, "missing") + len("missing")}):
+            fail(f"{what}: the error is not at `missing` in {want} columns", diags)
+
+        # A use after 🦆🦆, and its declaration after é∑🦆: the position
+        # asked is read in the encoding, and the place answered written in it.
+        decl, use = line_of("let total"), line_of("print(")
+        got = client.request("textDocument/definition", {**doc, "position": pos(use, "total")})
+        if not got or got["range"]["start"] != pos(decl, "total"):
+            fail(f"{what}: the definition of total is not at {decl}:{col(decl, 'total')}", got)
+        got = client.request("textDocument/hover", {**doc, "position": pos(use, "total")})
+        if not got or "total" not in got["contents"]["value"]:
+            fail(f"{what}: no hover of total", got)
+        got = client.request("textDocument/references", {**doc, "position": pos(decl, "total"),
+                                                         "context": {"includeDeclaration": True}})
+        if sorted((r["range"]["start"]["line"], r["range"]["start"]["character"]) for r in got or []) != \
+                sorted([(decl - 1, col(decl, "total")), (use - 1, col(use, "total"))]):
+            fail(f"{what}: the references of total", got)
+
+        # Semantic tokens: total's at its use starts where it does in the
+        # encoding and is five units long in both.
+        got = client.request("textDocument/semanticTokens/full", doc)
+        data, tokens, line, char = got["data"], {}, 0, 0
+        for i in range(0, len(data), 5):
+            dline, dchar, length = data[i:i + 3]
+            line += dline
+            char = char + dchar if dline == 0 else dchar
+            tokens[(line, char)] = length
+        if tokens.get((use - 1, col(use, "total"))) != len("total"):
+            fail(f"{what}: no five-unit token for total at {use}:{col(use, 'total')}", tokens)
+
+        # A UTF-8 column inside 🦆 is taken back to the duck's start, which
+        # holds no name; in UTF-16 the same number is a column of its own.
+        if want == "utf-8":
+            inside = {"line": use - 1, "character": col(use, "🦆") + 2}
+            got = client.request("textDocument/hover", {**doc, "position": inside})
+            if got:
+                fail(f"{what}: a hover inside 🦆", got)
+
+        client.request("shutdown", None)
+        client.send("exit", request=False)
+        code = client.p.wait(timeout=30)
+        if code != 0:
+            raise RuntimeError(f"goose lsp exited with {code}:\n{tc.decode(client.p.stderr.read())}")
