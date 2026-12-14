@@ -71,7 +71,7 @@ fn fract(x: f32) -> f32 { x - floor(x) }
 
 // The fraction of the way from a to b that v is, the inverse of std's lerp:
 // 0 at a, 1 at b, and past them outside [a, b]. Not clamped; NaN or an
-// infinity when a == b.
+// infinity when a == b, or when b - a or v - a overflows.
 fn inverse_lerp(a: f64, b: f64, v: f64) -> f64 { (v - a) / (b - a) }
 fn inverse_lerp(a: f32, b: f32, v: f32) -> f32 { (v - a) / (b - a) }
 
@@ -91,15 +91,17 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 // An angle in radians brought into [-PI, PI) by whole turns: PI itself
-// wraps to -PI, as a floored remainder would. The last step catches a
-// quotient that rounded across a turn. NaN for an infinity or a NaN.
+// wraps to -PI, as a floored remainder would. A huge input's quotient can
+// round and leave the remainder many turns out, so repeat the reduction
+// until it lands in range; for such inputs only the range is promised.
+// NaN for an infinity or a NaN.
 fn wrap_angle(x: f64) -> f64 {
     var r = x - TAU * floor((x + PI) / TAU);
-    if r >= PI { r -= TAU; } else if r < -PI { r += TAU; }
+    while r >= PI || r < -PI { r -= TAU * floor((r + PI) / TAU); }
     r
 }
 fn wrap_angle(x: f32) -> f32 {
     var r = x - TAU * floor((x + PI) / TAU);
-    if r >= PI { r -= TAU; } else if r < -PI { r += TAU; }
+    while r >= PI || r < -PI { r -= TAU * floor((r + PI) / TAU); }
     r
 }
