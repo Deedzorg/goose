@@ -71,16 +71,11 @@ inline const char *TName(TType t) {
 inline bool IsIdentStart(char c) { return isalpha((uint8_t)c) || c == '_'; }
 inline bool IsIdentCont(char c)  { return isalnum((uint8_t)c) || c == '_'; }
 
-// The UTF-8 sequence at p, where its bytes make one; empty for a byte that
-// is no character on its own, which a message must not quote: a diagnostic
-// is text, and the server sends it as JSON, which is UTF-8 throughout.
-inline string_view Utf8CharAt(const char *p) {
-    auto c = (uint8_t)*p;
-    size_t len = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
-    for (size_t i = 1; i < len; i++)
-        if (((uint8_t)p[i] & 0xC0) != 0x80) return {};
-    return string_view(p, len);
-}
+// The UTF-8 sequence at p in 0-terminated text, where its bytes make one;
+// empty for a byte that is no character on its own, which a message must not
+// quote: a diagnostic is text, and the server sends it as JSON, which is
+// UTF-8 throughout.
+inline string_view Utf8CharAt(const char *p) { return Utf8CharAt(p, p + strnlen(p, 4)); }
 
 // What a message calls the character at p: quoted, with its code point
 // where it is not ASCII, or the byte's value where it is no character.
@@ -105,6 +100,9 @@ struct Lexer {
     int line = 1;
     string_view filename;
     const char *source = nullptr;    // The whole text, for the line an error echoes.
+    // One past the text's last byte where the caller knows it: a NUL before
+    // it is a byte of the text rather than its end.
+    const char *end = nullptr;
     int fileidx = 0;                 // The file's index in Ast::sources, for diagnostics.
 
     // One past the previous token: where a construct that ended with it
@@ -120,6 +118,7 @@ struct Lexer {
     bool iuns = false;               // T_INTLIT above i64.max: a u64 constant.
     double fval = 0;                 // T_FLTLIT value.
     string sval;                     // T_STRLIT decoded value.
+    string numbuf;                   // Scratch buffer for INTLIT/FLTLIT digits
     bool smultiline = false;         // T_STRLIT: a """ string spanning lines.
     int tokline = 1;
     const char *toklinestart = nullptr;
@@ -135,8 +134,9 @@ struct Lexer {
     // (DepthBefore).
     int curlies = 0;
 
-    Lexer(string_view _filename, const char *_source, int _fileidx = 0)
-        : p(_source), filename(_filename), source(_source), fileidx(_fileidx) {
+    Lexer(string_view _filename, const char *_source, int _fileidx = 0,
+          const char *_end = nullptr)
+        : p(_source), filename(_filename), source(_source), end(_end), fileidx(_fileidx) {
         linestart = p;
         Next();
     }
@@ -177,10 +177,10 @@ struct Lexer {
         d.where = { fileidx, errline, 0, 0, 0 };
         d.message = msg;
         if (errlinestart) {
-            auto end = errlinestart;
-            while (*end && *end != '\n' && *end != '\r') end++;
+            auto lineend = errlinestart;
+            while (*lineend && *lineend != '\n' && *lineend != '\r') lineend++;
             auto caretpos = caret ? caret : errlinestart == toklinestart ? attr.data() : nullptr;
-            if (caretpos && caretpos >= errlinestart && caretpos <= end) {
+            if (caretpos && caretpos >= errlinestart && caretpos <= lineend) {
                 d.where.col = (int)(caretpos - errlinestart) + 1;
                 auto len = caretpos == attr.data() && attr.find('\n') == string_view::npos
                                ? attr.size() : (size_t)0;
@@ -188,8 +188,7 @@ struct Lexer {
                 d.where.endcol = d.where.col + (int)max<size_t>(len, 1);
             }
         }
-        d.text = RenderDiagnostic(d, filename, errlinestart ? string_view(source) : string_view(),
-                                  true);
+        d.text = RenderDiagnostic(d, filename, errlinestart ? string_view(source) : string_view());
         return d;
     }
 
@@ -218,6 +217,16 @@ struct Lexer {
         Next();
     }
 
+    [[noreturn]] void BareCarriageReturn(const char *at) {
+        // Past a lone CR, the lexer and the editor disagree on line numbers.
+        // Mark EOF immediately so parser recovery does not read a stale token.
+        p = end ? end : at + strlen(at);
+        tok = T_EOF;
+        scanning = false;
+        ErrorAt("a carriage return without a line feed after it: line endings are LF "
+                "or CRLF", line, linestart, at);
+    }
+
     void Next() {
         prevend = p;
         prevendline = line;
@@ -230,7 +239,11 @@ struct Lexer {
         again:
         for (;;) {
             auto c = *p;
-            if (c == ' ' || c == '\t' || c == '\r') { p++; }
+            if (c == ' ' || c == '\t') { p++; }
+            else if (c == '\r') {
+                if (p[1] != '\n') BareCarriageReturn(p);
+                p++;
+            }
             else if (c == '\n') { p++; line++; linestart = p; }
             else break;
         }
@@ -250,7 +263,13 @@ struct Lexer {
         };
         auto c = *p++;
         switch (c) {
-            case 0:   p--; Set(T_EOF); return;
+            case 0:
+                // The scan stays past the NUL, where recovery goes on from
+                // (SkipBrokenToken).
+                if (end && p <= end) Error("NUL character in source");
+                p--;
+                Set(T_EOF);
+                return;
 
             case '(': Set(T_LPAREN);   return;
             case ')': Set(T_RPAREN);   return;
@@ -332,9 +351,10 @@ struct Lexer {
                     auto own = true;
                     for (auto q = linestart; q < start; q++) own = own && (*q == ' ' || *q == '\t');
                     if (own && (!docstart || docline + 1 != line)) docstart = start;
-                    while (*p && *p != '\n') p++;
+                    // A CR is left to the scan above, which takes CRLF.
+                    while (*p && *p != '\n' && *p != '\r') p++;
                     if (own) {
-                        docend = p > start && p[-1] == '\r' ? p - 1 : p;
+                        docend = p;
                         docline = line;
                     }
                     goto again;
@@ -345,6 +365,7 @@ struct Lexer {
                     for (auto nesting = 1; nesting;) {
                         switch (*p++) {
                             case 0: p--; Error("unterminated /* comment");
+                            case '\r': if (*p != '\n') BareCarriageReturn(p - 1); break;
                             case '\n': line++; linestart = p; break;
                             case '*': if (*p == '/') { p++; nesting--; } break;
                             case '/': if (*p == '*') { p++; nesting++; } break;
@@ -380,64 +401,83 @@ struct Lexer {
 
             default: {
                 if (isdigit((uint8_t)c)) {
+                    numbuf.clear();
+                    auto ScanDigits = [&](bool ishex) {
+                        auto isdig = [ishex](uint8_t ch) { return ishex ? (bool)isxdigit(ch) : (bool)isdigit(ch); };
+                        while (isdig((uint8_t)*p) || *p == '_') {
+                            if (*p == '_') {
+                                if (!isdig((uint8_t)p[-1]) || !isdig((uint8_t)p[1]))
+                                    Error("invalid numeric separator");
+                            } else {
+                                  numbuf += *p;
+                            }
+                            p++;
+                        }
+                    };
                     if (c == '0' && (*p == 'x' || *p == 'X')) {
                         p++;
+                        numbuf += "0x";
                         auto numstart = p;
-                        while (isxdigit((uint8_t)*p)) p++;
+                        ScanDigits(true);
                         if (p == numstart) Error("hex digits expected after 0x");
                         // C99-style hex floats: 0x1.8p3 (binary exponent required).
                         auto ishexfloat = false;
                         if (*p == '.' && isxdigit((uint8_t)p[1])) {
                             ishexfloat = true;
+                            numbuf += '.';
                             p++;
-                            while (isxdigit((uint8_t)*p)) p++;
+                            ScanDigits(true);
                         }
                         if (*p == 'p' || *p == 'P') {
                             ishexfloat = true;
+                            numbuf += 'p';
                             p++;
-                            if (*p == '+' || *p == '-') p++;
+                            if (*p == '+' || *p == '-') { numbuf += *p; p++;}
                             if (!isdigit((uint8_t)*p)) Error("exponent digits expected in hex float");
-                            while (isdigit((uint8_t)*p)) p++;
+                            ScanDigits(false);
                         } else if (ishexfloat) {
                             Error("hex float requires a p exponent");
                         }
                         if (ishexfloat) {
-                            fval = strtod(string(start, p).c_str(), nullptr);
+                            fval = strtod(numbuf.c_str(), nullptr);
                             Set(T_FLTLIT);
                             return;
                         }
                         errno = 0;
-                        ival = (int64_t)strtoull(string(numstart, p).c_str(), nullptr, 16);
+                        ival = (int64_t)strtoull(numbuf.c_str(), nullptr, 16);
                         if (errno) Error("hex literal too large for 64 bits");
                         iuns = ival < 0;
                         Set(T_INTLIT);
                         return;
                     }
-                    while (isdigit((uint8_t)*p)) p++;
+                    numbuf += c;
+                    ScanDigits(false);
                     // A '.' only makes this a float if a digit follows; "1..2" must
                     // lex as int, "..", int.
                     auto isfloat = *p == '.' && isdigit((uint8_t)p[1]);
                     if (isfloat) {
+                        numbuf += '.';
                         p++;
-                        while (isdigit((uint8_t)*p)) p++;
+                        ScanDigits(false);
                     }
                     if ((*p == 'e' || *p == 'E') &&
                         (isdigit((uint8_t)p[1]) ||
                          ((p[1] == '+' || p[1] == '-') && isdigit((uint8_t)p[2])))) {
                         isfloat = true;
-                        p += 2;
-                        while (isdigit((uint8_t)*p)) p++;
+                        numbuf += 'e';
+                        p ++;
+                        if (*p == '+' || *p == '-') { numbuf += *p; p++; }
+                        ScanDigits(false);
                     }
-                    auto text = string(start, p);
                     if (isfloat) {
-                        fval = strtod(text.c_str(), nullptr);
+                        fval = strtod(numbuf.c_str(), nullptr);
                         Set(T_FLTLIT);
                     } else {
                         // Decimal literals cover the full u64 range; a value
                         // above i64.max is a u64 constant (§2).
                         errno = 0;
-                        ival = (int64_t)strtoull(text.c_str(), nullptr, 10);
-                        if (errno) Error(cat("integer literal too large for 64 bits: ", text));
+                        ival = (int64_t)strtoull(numbuf.c_str(), nullptr, 10);
+                        if (errno) Error(cat("integer literal too large for 64 bits: ", numbuf));
                         iuns = ival < 0;
                         Set(T_INTLIT);
                     }
