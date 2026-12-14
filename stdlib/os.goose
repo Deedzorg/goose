@@ -13,6 +13,8 @@ extern fn trim_memory() -> bool = "gs_trim_memory";
 
 // Files. Paths are UTF-8 everywhere, Windows included.
 extern fn read_file(path: const u8[:], out: u8[>..]&) -> bool = "gs_os_read_file";    // appends the whole file
+// Appends up to max bytes starting at a byte offset. Returns -1 on error.
+extern fn read_file(path: const u8[:], offset: i64, max: i64, out: u8[>..]&) -> i64 = "gs_os_read_file_range";
 extern fn write_file(path: const u8[:], data: const u8[:]) -> bool = "gs_os_write_file";
 // All or nothing: a new file beside `path`, flushed to disk and renamed over it.
 extern fn write_file_atomic(path: const u8[:], data: const u8[:]) -> bool = "gs_os_write_file_atomic";
@@ -80,3 +82,8 @@ fn sleep(seconds: f64) { sleep_ms((seconds * 1000.0) as! i64) }
 
 // Entropy, for seeding an rng.
 extern fn random_seed() -> u64 = "gs_os_random_u64";
+
+// Fills out with cryptographically secure random bytes from the OS, for
+// keys and nonces: getentropy(3), or ProcessPrng on Windows. False if the OS
+// gives none, and then out is not to be used.
+extern fn random_bytes(out: u8[:]) -> bool = "gs_os_random_bytes";

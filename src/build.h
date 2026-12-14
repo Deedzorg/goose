@@ -30,17 +30,20 @@ inline WebBackend WebBackendFiles() {
     return w;
 }
 
-// In main.cpp: the runtime's text hash, the runtime object's C, and a path's directory.
+// In main.cpp: the runtime's text hash, the runtime object's C, a path's directory and the
+// running compiler's path.
 string RuntimeVersion();
 string RuntimeObjectSource();
 string DirOf(const string &path);
+string ExePath(const char *argv0);
 
 struct BuildOptions {
     bool debug = false;       // --debug: GS_DEBUG=1, debug information, no C optimization
     bool verbose = false;     // -v: print every command and what it prints
     bool dryrun = false;      // --dry-run: print the commands and run nothing
     bool standalone = false;  // --standalone: no runtime object
-    string exe;               // -o: the executable; "" puts it beside the root source
+    bool shared = false;      // --shared: build a self-contained shared library
+    string exe;               // -o: the executable/library; "" puts it beside the root source
     string target;            // --target: "" for this machine, wasm64 or wasm64-web (Emscripten)
     vector<string> webfiles;  // --web-files: directories (src[@dst]) a web page's files hold
     bool threads = false;     // wasm64: the program starts threads (-pthread, shared memory)
@@ -80,22 +83,25 @@ struct Builder {
     }
 
     // The compile flags of both styles: optimization, or debug information
-    // and none of it. Defines go into the C itself (main.cpp), never here.
+    // and none of it, then the toolchain's own cflags. Defines go into the C
+    // itself (main.cpp), never here.
     vector<string> CFlags() const {
+        vector<string> f;
         if (tc.style == "msvc") {
-            vector<string> f = { "/nologo" };
+            f = { "/nologo" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
             else f.push_back("/O2");
-            return f;
+        } else if (opts.debug) {
+            f = { "-O0", "-g" };
+        } else {
+            f = { "-O2" };
         }
-        vector<string> f;
         // 64-bit WebAssembly (memory64): pointers stay the 8 bytes every
         // layout the compiler computes assumes (docs/design/wasm.md).
         if (opts.Wasm()) f.push_back("-m64");
         // Threads: atomics and shared memory in every object of the link.
         if (opts.Wasm() && opts.threads) f.push_back("-pthread");
-        if (opts.debug) f.push_back("-O0"), f.push_back("-g");
-        else f.push_back("-O2");
+        for (auto &c : tc.cflags) f.push_back(c);
         return f;
     }
 
@@ -184,13 +190,34 @@ struct Builder {
         return tc.style == "msvc" ? cat(lib, ".lib") : cat("-l", lib);
     }
 
+    // Whether CompileObject's `depfile` is MSVC's JSON (/sourceDependencies),
+    // not make's rule: cl's, where clang-cl writes make's through /clang:.
+    bool DepFileIsJson() const { return tc.style == "msvc" && tc.name != "clang-cl"; }
+
     // Compiles the C file `src` to the object `obj`, with `extra` flags
-    // (a package's includes and defines) after the usual ones.
+    // (a package's includes and defines) after the usual ones. With a
+    // `depfile`, the compiler writes there the files it read besides `src`
+    // (its headers, and any file it #includes): make's rule, or MSVC's JSON
+    // as DepFileIsJson says.
     bool CompileObject(const string &src, const string &obj, const string &what,
-                       const string &logfile, const vector<string> &extra = {}) const {
+                       const string &logfile, const vector<string> &extra = {},
+                       const string &depfile = "") const {
         vector<string> argv = Driver();
         for (auto &f : CFlags()) argv.push_back(f);
         for (auto &f : extra) argv.push_back(f);
+        if (!depfile.empty()) {
+            if (DepFileIsJson()) {
+                argv.push_back("/sourceDependencies");
+                argv.push_back(depfile);
+            } else if (tc.style == "msvc") {
+                argv.push_back("/clang:-MMD");
+                argv.push_back(cat("/clang:-MF", depfile));
+            } else {
+                argv.push_back("-MMD");
+                argv.push_back("-MF");
+                argv.push_back(depfile);
+            }
+        }
         if (tc.style == "msvc") {
             argv.push_back("/c");
             argv.push_back(src);
@@ -215,7 +242,7 @@ struct Builder {
             argv.push_back("/nologo");
             argv.push_back("/LD");
             argv.push_back(cat("/Fe:", out));
-            argv.push_back(cat("/Fo:", builddir, "\\"));
+            argv.push_back(cat("/Fo:", builddir, "/"));
             for (auto &o : objects) argv.push_back(o);
             for (auto &l : libs) argv.push_back(l);
         } else {
@@ -230,19 +257,58 @@ struct Builder {
     }
 
     // Compiles `src` and links it with `objects` and the response files
-    // `rsps` into `exe`, with `builddir` taking the intermediates.
+    // `rsps` into `exe`, with `builddir` taking the intermediates: an
+    // executable, or with --shared a shared library, whose C holds the
+    // runtime (a shared build is standalone) and whose package objects are
+    // position independent already (native.h).
     bool Link(const string &src, const vector<string> &objects, const vector<string> &rsps,
               const string &exe, const string &builddir, const string &logfile) const {
         vector<string> argv = Driver();
         for (auto &f : CFlags()) argv.push_back(f);
         if (tc.style == "msvc") {
+            if (opts.shared) argv.push_back("/LD");
+            else argv.push_back("/F67108864");
             argv.push_back(cat("/Fe:", exe));
-            argv.push_back(cat("/Fo:", builddir, "\\"));
-            if (opts.debug) argv.push_back(cat("/Fd:", builddir, "\\", PathStem(exe), ".pdb"));
+            argv.push_back(cat("/Fo:", builddir, "/"));
+            if (opts.debug) argv.push_back(cat("/Fd:", builddir, "/", PathStem(exe), ".pdb"));
             argv.push_back(src);
             for (auto &o : objects) argv.push_back(o);
             for (auto &r : rsps) argv.push_back(cat("@", r));
         } else {
+            if (opts.shared) {
+                // Not on Windows, where clang rejects the flag for its
+                // target (the code is position independent regardless).
+                #ifndef _WIN32
+                    argv.push_back("-fPIC");
+                #endif
+                argv.push_back("-shared");
+                #ifdef __linux__
+                    // A host linked by path must record the library's name,
+                    // not its build directory. -Xlinker keeps commas in it.
+                    argv.push_back("-Xlinker");
+                    argv.push_back("-soname");
+                    argv.push_back("-Xlinker");
+                    argv.push_back(filesystem::path(exe).filename().string());
+                #endif
+                // ld64 otherwise takes the library's install name from -o
+                // as written, often a relative path, which a host linked
+                // against it records and dyld then reads against the
+                // current folder. @rpath lets the host say where to look.
+                #ifdef __APPLE__
+                    argv.push_back(cat("-Wl,-install_name,@rpath/", BaseName(exe)));
+                #endif
+            } else if (!opts.Wasm()) {
+                // The native stack a native executable's main gets (a wasm
+                // link sets its own, WasmLinkFlags).
+                #ifdef _WIN32
+                    auto r = opts.dryrun ? ProcessResult {} : RunProcess({ tc.cc, "-dumpmachine" });
+                    argv.push_back(r.output.find("msvc") != string::npos
+                                       ? "-Wl,/STACK:67108864"
+                                       : "-Wl,--stack,67108864");
+                #elif defined(__APPLE__)
+                    argv.push_back("-Wl,-stack_size,0x4000000");
+                #endif
+            }
             argv.push_back(src);
             for (auto &o : objects) argv.push_back(o);
             if (opts.Wasm())
@@ -298,8 +364,9 @@ inline string RuntimeObject(const Builder &b) {
 // which built the native parts whose response files are `nativersps`
 // (native.h and builtin.h, found by the caller) in link order, a package's
 // before the packages it requires and the program's own C first of all, and
-// links the executable, named by -o, the program's sidecar (`output`) or the
-// root file. The exit code.
+// links the executable, or with --shared the shared library (lib<stem>.so,
+// lib<stem>.dylib or <stem>.dll), named by -o, the program's sidecar
+// (`output`) or the root file. The exit code.
 inline int BuildExecutable(const string &rootfile, const string &cfile, const string &builddir,
                            const Toolchain &tc, const BuildOptions &opts, FILE *msgs,
                            const vector<string> &nativersps, const string &output) {
@@ -312,15 +379,26 @@ inline int BuildExecutable(const string &rootfile, const string &cfile, const st
     }
     auto exe = opts.exe;
     if (exe.empty()) {
-        exe = cat(DirOf(rootfile), output.empty() ? PathStem(rootfile) : output);
-        // wasm64: prog.js, which Node runs, and prog.wasm beside it.
-        auto ext = opts.Wasm() ? string(".js") : string();
-        #ifdef _WIN32
-            if (!opts.Wasm()) ext = ".exe";
-        #endif
-        if (!ext.empty() && (exe.size() < ext.size() ||
-                             exe.compare(exe.size() - ext.size(), ext.size(), ext) != 0))
-            exe += ext;
+        auto stem = output.empty() ? PathStem(rootfile) : output;
+        if (opts.shared) {
+            #ifdef _WIN32
+                exe = cat(DirOf(rootfile), stem, ".dll");
+            #elif defined(__APPLE__)
+                exe = cat(DirOf(rootfile), "lib", stem, ".dylib");
+            #else
+                exe = cat(DirOf(rootfile), "lib", stem, ".so");
+            #endif
+        } else {
+            exe = cat(DirOf(rootfile), stem);
+            // wasm64: prog.js, which Node runs, and prog.wasm beside it.
+            auto ext = opts.Wasm() ? string(".js") : string();
+            #ifdef _WIN32
+                if (!opts.Wasm()) ext = ".exe";
+            #endif
+            if (!ext.empty() && (exe.size() < ext.size() ||
+                                 exe.compare(exe.size() - ext.size(), ext.size(), ext) != 0))
+                exe += ext;
+        }
     }
     if (!opts.dryrun) {
         std::error_code ec;

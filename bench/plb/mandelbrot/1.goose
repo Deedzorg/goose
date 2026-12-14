@@ -48,7 +48,7 @@ inline fn mbrot(cr: f64[BLOCK], ci: f64) -> u8[BLOCK / 8] {
 simd fn render_row(out: u8[:], xs: f64[BLOCK][:], ci: f64) {
     assert(out.len == xs.len * (BLOCK / 8));
     for cr, i in xs {
-        copy_into(out[i * (BLOCK / 8)..(i + 1) * (BLOCK / 8)], mbrot(cr, ci));
+        copy_from(out[i * (BLOCK / 8)..(i + 1) * (BLOCK / 8)], mbrot(cr, ci));
     }
 }
 
@@ -98,28 +98,28 @@ fn md5_block(h: u32[4]&, blk: u8[:]) {
         a = d;
         d = c;
         c = b;
-        b = b + ((t << MD5_S[i]) | (t >> (32 - MD5_S[i])));
+        b = b + rotl(t, MD5_S[i]);
     }
     for i in 16..32 {
         let t = a + ((d & b) | (~d & c)) + MD5_K[i] + w[(5 * i + 1) % 16];
         a = d;
         d = c;
         c = b;
-        b = b + ((t << MD5_S[i]) | (t >> (32 - MD5_S[i])));
+        b = b + rotl(t, MD5_S[i]);
     }
     for i in 32..48 {
         let t = a + (b ^ c ^ d) + MD5_K[i] + w[(3 * i + 5) % 16];
         a = d;
         d = c;
         c = b;
-        b = b + ((t << MD5_S[i]) | (t >> (32 - MD5_S[i])));
+        b = b + rotl(t, MD5_S[i]);
     }
     for i in 48..64 {
         let t = a + (c ^ (b | ~d)) + MD5_K[i] + w[(7 * i) % 16];
         a = d;
         d = c;
         c = b;
-        b = b + ((t << MD5_S[i]) | (t >> (32 - MD5_S[i])));
+        b = b + rotl(t, MD5_S[i]);
     }
     h[0] += a;
     h[1] += b;
@@ -173,7 +173,7 @@ fn main() {
     row.resize(xs.len * (BLOCK / 8), 0);
     for y in size {
         render_row(row, xs, y * inv - 1.0);
-        copy_into(image[y * row_bytes..(y + 1) * row_bytes], row[..row_bytes]);
+        copy_from(image[y * row_bytes..(y + 1) * row_bytes], row[..row_bytes]);
     }
     var out: u8[>..] = [];
     format(out, "P4\n", size, " ", size, "\n");

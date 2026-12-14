@@ -79,6 +79,13 @@ inline Node *Node::Clone(Ast &ast) const {
             d->expansionbinding = 0;
         }
     }
+    if (ctx) if (auto q = Is<ConstQuery>(c)) {
+        if (auto arg = ctx->Find(expansionbinding)) {
+            q->owner = arg->owner;
+            q->field = arg->field;
+            q->expansionbinding = 0;
+        }
+    }
     return c;
 }
 
@@ -140,6 +147,7 @@ inline Node *Binary::Clone1(Ast &ast) const {
 
 inline Node *Dot::Clone1(Ast &ast) const {
     auto d = ast.New<Dot>(line, obj->Clone(ast), name, ns);
+    if (enumtype) d->enumtype = ast.CloneExpansionType(enumtype);
     d->accessorowner = accessorowner;
     d->incomplete = incomplete;
     return d;
@@ -262,6 +270,12 @@ inline Node *Break::Clone1(Ast &ast) const {
 }
 
 inline Node *Continue::Clone1(Ast &ast) const { return ast.New<Continue>(line); }
+inline Node *Yield::Clone1(Ast &ast) const {
+    auto y = ast.New<Yield>(line, CloneOrNull(ast, val));
+    y->hasas = hasas;
+    y->as = as;
+    return y;
+}
 inline Node *Defer::Clone1(Ast &ast) const {
     return ast.New<Defer>(line, (Block *)body->Clone(ast));
 }
@@ -339,6 +353,32 @@ inline Node *ConstFor::Clone1(Ast &ast) const {
     return cf;
 }
 
+inline Node *ConstQuery::Clone1(Ast &ast) const {
+    auto q = ast.New<ConstQuery>(line, query, name);
+    for (auto t : types) q->types.push_back(ast.CloneExpansionType(t));
+    q->owner = owner;
+    q->field = field;
+    return q;
+}
+
+inline Node *ConstAssert::Clone1(Ast &ast) const {
+    return ast.New<ConstAssert>(line, cond->Clone(ast), (StrLit *)msg->Clone(ast));
+}
+
+inline Node *ConstIf::Clone1(Ast &ast) const {
+    auto ci = ast.New<ConstIf>(line);
+    ci->armfragments = armfragments;
+    for (auto &br : branches) {
+        ConstIfBranch b;
+        b.cond = CloneOrNull(ast, br.cond);
+        b.body = CloneOrNull(ast, br.body);
+        for (auto &fi : br.inits) b.inits.push_back(ast.CloneFieldInit(fi));
+        for (auto &arm : br.arms) b.arms.push_back(CloneArm(ast, arm));
+        ci->branches.push_back(b);
+    }
+    return ci;
+}
+
 inline FieldInit Ast::CloneFieldInit(const FieldInit &fi) {
     auto out = fi;
     out.val = fi.val->Clone(*this);
@@ -366,12 +406,21 @@ inline TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
             if (!a->type) return invalid(cat("const for binding ", t->named->name, " is not a type"));
             if (!t->named->args.empty()) return invalid("const for type binding takes no type arguments");
             auto b = a->type;
+            auto cq = t->cq || b->cq;
             if (t->named->varmode) {
                 if (b->kind != TY_ENUM) return invalid("variable mode requires an ADT type");
+                if (b->enu->varmode) return invalid("type is already variable-mode");
                 b = EnumOf(b->enu->en, b->enu->args, true, t->line);
             }
-            return t->cq ? ConstOf(b) : b;
+            if (cq) b = ConstOf(b);
+            return t->lq ? LinearOf(b) : b;
         }
+    }
+    switch (t->kind) {
+        case TY_GENERIC: case TY_UNRESOLVED: case TY_STRUCT: case TY_ENUM:
+        case TY_ARRAY: case TY_SLICE: case TY_REF: case TY_VARIANT: case TY_FN:
+            break;
+        default: return t;
     }
     // Copy compound templates: sizes and nested type arguments can depend
     // on this entry even when their outer kind does not.
@@ -400,11 +449,14 @@ inline TypeExpr *Ast::CloneExpansionType(TypeExpr *t) {
             n->ref->sub = CloneExpansionType(t->ref->sub); break;
         case TY_VARIANT:
             n->var = NewDetail<TypeVariant>(); *n->var = *t->var;
-            n->var->adt = CloneExpansionType(t->var->adt); break;
+            n->var->adt = CloneExpansionType(t->var->adt);
+            if (!n->var->variant && n->var->adt->kind == TY_ENUM)
+                n->var->variant = n->var->adt->enu->en->FindVariant(n->var->name);
+            break;
         case TY_FN:
             n->fn = NewDetail<TypeFn>(); *n->fn = *t->fn;
             args(n->fn->args); args(n->fn->rets); break;
-        default: return t;
+        default: break;
     }
     return n;
 }
@@ -419,10 +471,7 @@ inline Node *AliasDecl::Clone1(Ast &ast) const { return ast.New<AliasDecl>(line,
 
 #define CH(c) if (c) f(c)
 
-inline void ConstFor::Children(const function<void(Node *)> &f) const {
-    for (auto c : constants) f(c);
-    CH(body);
-    for (auto &fi : inits) f(fi.val);
+inline void ArmChildren(const vector<MatchArm> &arms, const function<void(Node *)> &f) {
     for (auto &arm : arms) {
         CH(arm.expansion);
         for (auto &pi : arm.pat.items) {
@@ -430,6 +479,26 @@ inline void ConstFor::Children(const function<void(Node *)> &f) const {
             CH(pi.hi);
         }
         CH(arm.body);
+    }
+}
+
+inline void ConstFor::Children(const function<void(Node *)> &f) const {
+    for (auto c : constants) f(c);
+    CH(body);
+    for (auto &fi : inits) f(fi.val);
+    ArmChildren(arms, f);
+}
+
+inline void ConstQuery::Children(const function<void(Node *)> &) const {}
+
+inline void ConstAssert::Children(const function<void(Node *)> &f) const { f(cond); }
+
+inline void ConstIf::Children(const function<void(Node *)> &f) const {
+    for (auto &br : branches) {
+        CH(br.cond);
+        CH(br.body);
+        for (auto &fi : br.inits) f(fi.val);
+        ArmChildren(br.arms, f);
     }
 }
 
@@ -468,6 +537,10 @@ inline void Binary::Children(const function<void(Node *)> &f) const {
 inline void Dot::Children(const function<void(Node *)> &f) const { f(obj); }
 
 inline void Call::Children(const function<void(Node *)> &f) const {
+    if (lowered) {
+        f(lowered);
+        return;
+    }
     f(callee);
     for (auto a : args) f(a);
     CH((Node *)trailing);
@@ -504,14 +577,7 @@ inline void IfExpr::Children(const function<void(Node *)> &f) const {
 
 inline void MatchExpr::Children(const function<void(Node *)> &f) const {
     f(scrutinee);
-    for (auto &arm : arms) {
-        CH(arm.expansion);
-        for (auto &pi : arm.pat.items) {
-            f(pi.lo);
-            CH(pi.hi);
-        }
-        CH(arm.body);
-    }
+    ArmChildren(arms, f);
 }
 
 inline void EarlyBlock::Children(const function<void(Node *)> &f) const { f(body); }
@@ -530,11 +596,28 @@ inline void ForLoop::Children(const function<void(Node *)> &f) const {
     f(body);
 }
 
+// A coroutine's return stores its values (TypeCheck::CheckCoroReturn):
+// each is then the right-hand side of one of `stores`.
 inline void Return::Children(const function<void(Node *)> &f) const {
+    if (finishes) {
+        for (auto s : stores) f(s);
+        return;
+    }
     for (auto v : vals) f(v);
 }
 
 inline void Break::Children(const function<void(Node *)> &f) const { CH(val); }
+inline void Yield::Children(const function<void(Node *)> &f) const { CH(val); }
+
+// Whether the code under n has a yield: a suspension point, across which a
+// C local of the resume function keeps nothing.
+inline bool HasYield(const Node *n) {
+    if (!n) return false;
+    if (Is<Yield>(n)) return true;
+    auto found = false;
+    n->Children([&](Node *c) { found = found || HasYield(c); });
+    return found;
+}
 
 inline void FunVal::Children(const function<void(Node *)> &f) const { f(body); }
 
@@ -554,9 +637,15 @@ inline void IncDec::Children(const function<void(Node *)> &f) const { f(lval); }
 // The direct children of a checked node that run. A call's trailing block
 // (Call::trailing) is the unchecked template; what runs is the instance
 // typecheck checked into Call::fvbody. Every walk over checked trees --
-// the optimizer's, BCE's, codegen's -- takes this in place of Children.
+// the optimizer's, BCE's, codegen's -- takes this in place of Children. A
+// call of a coroutine from another's body runs as the block that stands for
+// it (Call::lowered), and as nothing else.
 inline void RunChildren(Node *n, const function<void(Node *)> &f) {
     if (auto c = Is<Call>(n)) {
+        if (c->lowered) {
+            f(c->lowered);
+            return;
+        }
         f(c->callee);
         for (auto a : c->args) f(a);
         if (c->fvbody) f(c->fvbody);
@@ -604,13 +693,15 @@ inline bool MayReachLocal(Node *n, const VarDef *v) {
         if (!m || found) return;
         if (auto id = Is<Ident>(m); id && id->vdef) {
             auto d = id->vdef;
-            if (d == v) found = true;
-            else if (!d->isglobal && !d->isparam && d->type) {
-                auto refs = d->type->kind == TY_REF || d->type->kind == TY_SLICE;
-                if ((refs && (!d->refrootknown || d->ref.alts.empty() || reaches(d->ref))) ||
-                    reaches(d->contents))
-                    found = true;
-            }
+            auto checkdef = [&](const VarDef *x) {
+                if (x == v) return true;
+                if (x->isglobal || x->isparam || !x->type) return false;
+                auto refs = x->type->kind == TY_REF || x->type->kind == TY_SLICE;
+                return (refs && (!x->refrootknown || x->ref.alts.empty() || reaches(x->ref))) ||
+                       reaches(x->contents);
+            };
+            if (checkdef(d)) found = true;
+            for (auto c : d->components) if (c && checkdef(c)) found = true;
         }
         RunChildren(m, walk);
     };
@@ -621,9 +712,9 @@ inline bool MayReachLocal(Node *n, const VarDef *v) {
 // The local a function or inlined body builds at its result destination
 // (§7.3): the top-level local that a `return` to `target` hands back in
 // position `resultidx`, when no other return there hands back another one,
-// and every other value returned there is built without reaching it. That
-// value is constructed behind the local's elements and moved down over them,
-// as every exit's value is that finds part of a value at its destination.
+// and an alternate value there neither reaches it nor is followed by a value
+// that does. An alternate is built behind the local's elements and moved
+// down over them, like any exit's value built at a partly used destination.
 // Null when there is no such local; then `stop`, if given, names the local a
 // return hands back and says what stood in the way where there is one.
 struct NamedResultStop {
@@ -632,7 +723,8 @@ struct NamedResultStop {
     Node *at = nullptr;           // The value or return that stood in the way.
 };
 inline const VarDef *NamedResultOf(Block *fnbody, SFunction *target, size_t nrets,
-                                   size_t resultidx, NamedResultStop *ns = nullptr) {
+                                   size_t resultidx, NamedResultStop *ns = nullptr,
+                                   bool all_returns = false) {
     // Only bindings BindLocal places: a multi-name receive wires a call's
     // channels into locals of its own, which are not at a return destination.
     set<const VarDef *> toplocals;
@@ -651,18 +743,25 @@ inline const VarDef *NamedResultOf(Block *fnbody, SFunction *target, size_t nret
     auto consider = [&](Node *val) {
         auto id = Is<Ident>(val);
         if (!id || !id->vdef || !toplocals.count(id->vdef)) {
-            others.push_back(val);
-            return;
+            if (all_returns) stopped("not every return gives it", val);
+            else others.push_back(val);
+            return false;
         }
         if (cand && cand != id->vdef)
             stopped(cat("another return hands back `", id->vdef->name, "`"), val);
         if (!cand) cand = id->vdef;
+        return true;
     };
     function<void(Node *)> walk = [&](Node *n) {
         if (!n) return;
-        if (auto r = Is<Return>(n); r && r->target == target) {
+        if (auto r = Is<Return>(n); r && (r->target == target || (all_returns && !r->target))) {
             if (r->vals.size() != nrets) stopped("a return forwards several results of a call", r);
-            else consider(r->vals[resultidx]);
+            else if (!consider(r->vals[resultidx]) && !all_returns) {
+                // Results are emitted in order. An alternate can overwrite
+                // the local's storage before the remaining values see it.
+                for (size_t j = resultidx + 1; j < nrets; ++j)
+                    others.push_back(r->vals[j]);
+            }
         }
         RunChildren(n, walk);
     };

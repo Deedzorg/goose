@@ -11,7 +11,7 @@ specification. The other documents cover the library, tools, and compiler.
 |---|---|---|
 | [README](../README.md) | What Goose is and why, in one page, with the numbers. | You want to know whether to look further. |
 | [Tutorial](tutorial.md) | The language by example, concentrating on what is different about Goose: where values live, the array family, references that survive growth, enums in two sizes, `return … from`, threads. | You are new to Goose. It takes about an afternoon to read. |
-| [Language reference](reference.md) | Every feature, topic by topic, with a compiling example for each. It covers the whole language in a form meant for reading, and points into the specification for every rule. | You know the basics and want all of it, or want to look something up. |
+| [Language reference](reference.md) | Every feature organized by topic, with a compiling example for each, linking into the specification for every rule. | You know the basics and want complete coverage, or want to look something up. |
 | [Specification](goose_spec.md) | The exact rules, in the language an implementor needs: size classes, construction, the lifetime and shrink rules, the compilation model, the representation. | You want to know why something did not compile, or are writing an implementation. |
 
 ## Library and tools
@@ -32,8 +32,10 @@ specification. The other documents cover the library, tools, and compiler.
   Mandelbrot, a spinning cube and two small games.
 * [VS Code extension](../vscode/README.md): highlighting, checks on save,
   and one-key runs.
-* [Other editors](editors.md): the language server in Neovim, Helix and
-  Emacs, and `goose format`, the formatter, on save.
+* [Other editors](editors.md): the language server in Neovim, Helix,
+  Emacs and Zed, and `goose format`, the formatter, on save.
+* [Debugging](debugger.md): `goose build -g`, and stepping the Goose source
+  in LLDB, gdb, Visual Studio, IntelliJ and VS Code.
 
 ## Benchmarks
 
@@ -67,6 +69,8 @@ and the reference describe what was built; these say why.
   structures of relative references.
 * [Namespaces](design/namespaces.md): minimal namespaces and qualified
   names.
+* [Call location](design/call_location.md): `src_file()` and `src_line()`, and why
+  a default takes the line of the call that left it out.
 * [Builds and packages](design/packages.md): the design behind `goose
   build` and packages from git.
 * [The in-process backend](design/jit_backend.md): how TinyCC runs a
@@ -109,20 +113,30 @@ and the reference describe what was built; these say why.
   `goose dap` adapter in front of `lldb-dap`, compared with visualizers in
   the native debuggers and with a debugger built into the compiler; a
   proposal.
-* [Ownership without destructors](design/ownership.md): an `own`
-  qualifier that is an obligation the checker discharges, never a release
-  the compiler writes; what that costs against the existing non-copyable
-  class, how pools and coroutine frames would use it, and what it leaves
-  untouched; a research note.
+* [Ownership without destructors](design/ownership.md): a qualifier
+  (`own` in the note, built as `linear`) that is an obligation the checker
+  discharges, never a release the compiler writes; what that costs against
+  the existing non-copyable class, how pools and coroutine frames would use
+  it, and what it leaves untouched; a research note.
+* [Child threads](design/child_threads.md): fork-join over shared memory
+  inside one program, with the parent dormant: `par for` as one claim with
+  a thread level and a lane level, what a body may touch, structural and
+  proven disjointness, a pool measured against today's spawn, and what
+  ISPC, Halide, OpenMP, rayon and the rest built; a research note.
+* [Slicing sequential arrays](design/sequential_slicing.md): handing on a
+  run that a scan of a sequential array found. A prefix by count is always
+  constant-time, and a suffix is constant-time at a loop's cursor, so the
+  scan captures `log[i..]` and hands on `from[..n]`, with nothing to prove.
+  It also covers why spans between two references, run-time checks and
+  pointer-pair slices were rejected; implemented.
 
 ## Getting the compiler
 
 Prebuilt compilers for Windows, Linux and macOS are on the
-[releases page](https://github.com/aardappel/goose/releases); the
-[README](../README.md#install-a-release) says what each platform needs
-beside them, and how to [build from source](../README.md#build-and-run).
-For questions and discussion, use the
-[Discord](https://discord.gg/397eZdbnsR) and the
+[releases page](https://github.com/aardappel/goose/releases); see the
+[README](../README.md#install-a-release) for platform requirements and how to
+[build from source](../README.md#build-and-run). For questions and discussion,
+join the [Discord](https://discord.gg/397eZdbnsR) or visit the
 [GitHub repository](https://github.com/aardappel/goose).
 
 ## Standalone pages

@@ -45,6 +45,12 @@
 - [7. The community `suspend_fn` sketch](#7-the-community-suspend_fn-sketch)
 - [8. Steps](#8-steps)
 - [9. Open questions](#9-open-questions)
+- [10. The first build, and what it found](#10-the-first-build-and-what-it-found)
+  - [10.1 How it is built](#101-how-it-is-built)
+  - [10.2 What matched the design](#102-what-matched-the-design)
+  - [10.3 Where the build differs](#103-where-the-build-differs)
+  - [10.4 What a resume costs](#104-what-a-resume-costs)
+  - [10.5 What to settle before this leaves the branch](#105-what-to-settle-before-this-leaves-the-branch)
 - [References](#references)
 
 </details>
@@ -84,7 +90,9 @@ for each part, section 8 the order to build it in.
   yielded; `result(f)` reads a finished frame's result (4.3). Yield and
   resume values are flat data, not callbacks: a coroutine *tells* its
   resumer what it waits for, and the resumer, not a waker, decides what to
-  do about it (2.7).
+  do about it (2.7). A yield can name the answers it accepts
+  (`yield w as Done`), so the body handles only those and a wrong one
+  aborts at the `resume` that sent it (4.3, 6.10).
 * **Everything else is a library**: event loops, timers, channels,
   cancellation, structured concurrency, `select`, `run_blocking`,
   generators-as-iterators (4.13, 5). The language supplies the state
@@ -640,6 +648,28 @@ let w, suspended = resume(task, Event.Ready);   // runs to the next yield or to 
   resumer, and returns from `resume`. The next `resume(f, x)` continues
   after it, and `x` is the value of the `yield` expression. Without a
   `resume X` clause, `yield e;` is a statement.
+* `yield e as V` and `yield e as (V1, V2, …)` name the answers this yield
+  accepts, when `X` is an ADT: variants written bare, as match arms name
+  them (§8.1). With one variant the yield's value has the variant type
+  `X.V` (§8.2), so its payload is read directly (`let d = yield
+  Wait.Read { fd: fd } as Done;` then `d.n`); with a list it is an `X`
+  known to hold one of them, and a `match` over it is exhaustive over the
+  list alone. The `as` belongs to the yield; a conversion of the yielded
+  value is parenthesized (`yield (n as i32)`). A yield without `as`, and a
+  yield inside a called coroutine that ignores the resume value (4.4),
+  accepts every value of `X`.
+* The resume checks it. `resume(f, x)` tests `x`'s tag against the list of
+  the yield `f` is suspended at and aborts otherwise, naming both places
+  ("resumed `fill` with `Event.Timeout` at `loop.goose:31`; it waits at
+  `serve.goose:14`, which accepts `Ready`, `Hangup`, `Cancel`"). A wrong
+  answer therefore stops the scheduler that sent it instead of reaching a
+  catch-all in the body. When every yield in a coroutine's call tree has an
+  `as`, the union of the lists is a property of the frame type, and a
+  `resume` whose argument is a variant literal outside that union is a
+  compile error. Whether `x` fits the particular yield a frame is at is
+  known only at run time: the scheduler learned where each frame waits
+  from the yielded value and filed the frame by it (in `by_fd`, in a timer
+  heap), and the frame's type does not record that (6.10).
 * `result(f)` reads a finished frame's results (`let a, b = result(f);`
   for several). It aborts on a frame that has not finished.
 
@@ -934,13 +964,20 @@ L0: for (;;) {
 * **The resumer.** `resume(f, x)` is a direct call of the frame type's
   resume function, inlined into a loop that is its only caller by the
   existing policy. No thread-local, no runtime function, no table.
+* **The `as` check** (4.3) sits in the switch case of a yield that has
+  one, before the reload: `case 1: if (ev.tag != READY && ev.tag !=
+  HANGUP) gs_fail_resume(…);`, a mask test for a longer list. It is one
+  compare and branch on a path that already dispatches on the tag, and for
+  a single variant it replaces the test the body would otherwise make. The
+  abort names the `resume`'s location as other builtins' aborts do, and the
+  yield's, a constant per case.
 
 What it costs, per operation:
 
 | Operation | Cost |
 |---|---|
 | start (`serve { c }`) | the parameters stored, a zero tag |
-| `resume` | one direct call (often inlined), one switch, the loads of the locals live at that point |
+| `resume` | one direct call (often inlined), one switch, the loads of the locals live at that point; one tag test after a yield with `as` |
 | `yield` | the stores of the locals live after it, a tag store, the yield value in registers, a return |
 | finish | a tag store, the result store, a return |
 | a called coroutine | nothing per call when spliced; one extra switch per level per resume when nested |
@@ -1002,7 +1039,10 @@ coro fn fill(c: Conn&<u32 in conns>) -> bool resume Event {
     loop {
         let n = net::recv(c.fd, c.inbuf);
         if n != net::AGAIN { return n > 0; }
-        guard (yield Wait.Readable { fd: c.fd }) == Event.Ready else { return false; }
+        // A readiness wait is never answered by Timeout: a loop that sends
+        // one here aborts at its resume instead of reading as a hangup.
+        let ev = yield Wait.Readable { fd: c.fd } as (Ready, Hangup, Cancel);
+        guard ev == Event.Ready else { return false; }
     }
 }
 
@@ -1074,6 +1114,14 @@ What this shows about the fit:
   and then it is a queue.
 * The protocol logic (`http::respond`) is uncolored and testable without a
   socket.
+* `fill` and `flush` are the protocol's per-wait signatures: code above
+  them calls `fill(c)` and gets a `bool`, never seeing `Wait` or `Event`,
+  and their `as` lists record which answers each wait takes. A loop with
+  several resume sites (fds, timers, new connections) handles a yielded
+  `Wait` in one place with case functions (§8.2), an
+  `fn on_wait(r: Wait.Readable, i: i64)` per variant called as
+  `on_wait(w, i)`, and resumes every frame the same way whatever it waits
+  for.
 
 ## 6. Options, with pros and cons
 
@@ -1147,7 +1195,13 @@ conventional `io::Wait`/`io::Event` pair in the standard library that its
 reference loop consumes, so that library coroutines and loops interoperate,
 with the language itself indifferent. A loop with other needs defines its
 own types and adapts. This is the explicit trade of dynamic dispatch for
-flat data, and it is the same trade Goose makes everywhere else.
+flat data, and it is the same trade Goose makes everywhere else. A library
+coroutine that should commit to no protocol at all need not have one: it
+is an ordinary HOF over a waiting coroutine passed as a static function
+value, `fn tick<Sleep>(period_ns: i64) { loop { Sleep(period_ns); … } }`,
+which 4.6 lets call a `coro fn` value, and the application passes its own
+`coro fn` that yields in its own protocol. No adapter and no merged enum
+is written; the specialization joins the caller's frame like any block.
 
 **6.8 Fixed-size results and yields only (recommended) / nonfixed
 results.** A `[>..]` result is built at its destination by the call that
@@ -1161,7 +1215,76 @@ sketch's `suspend_fn` is the other obvious spelling. `yield` is universal.
 `resume`/`result` as builtins (like `thread_spawn`/`thread_wait`), reached
 by UFCS as members. The `resume X` header clause is the least settled part:
 alternatives are a marked parameter (`ev: resume Event`) or an attribute
-list. `await` as a keyword is deliberately absent: a call is a call.
+list. `await` as a keyword is deliberately absent: a call is a call. The
+narrowing of 4.3 borrows `as` from the checked conversion (`x as (u32 in
+a)` aborts when `x` does not fit, §3.11) because it is one: the resume
+value converted to a narrower type, failing at the resume. Alternatives
+are `yield e expect V` and a match-shaped `yield e -> (V1, V2)`.
+
+**6.10 Narrowing the resume value at the yield (recommended) / a declared
+wait-to-answer mapping / answer lists on the `Wait` variants / the whole
+union.** With one `resume X` per coroutine, every yield receives all of
+`X`, though only a few variants can sensibly arrive at any one of them.
+Being exhaustive over `X` does not make a `match` applicable, and a
+catch-all (`guard (yield w) == Event.Ready else { return false; }`)
+silently absorbs a scheduler that sends the wrong one. The
+[resume-conditions proposal][conditions] answers this by declaring per
+wait the one type that answers it (`resume if FileWontBlock ->
+net::Event;`), naming the condition at the resume (`resume<FileWontBlock>
+(task, ev)`), and fulfilling each condition in an `on_suspend` overload
+that the resume calls. Weighed against 1.2:
+
+* *The pairing is a run-time fact.* A scheduler files each suspended frame
+  by what it waits for (`by_fd`, a timer heap) and resumes it later from
+  there; the frame's type does not record which wait it is at. So
+  `resume<C>` on a coroutine with more than one condition checks the tag
+  at run time, and what it checks statically is that the proof has `C`'s
+  type and that `C` is one of the coroutine's conditions. A static check
+  takes typestate: frame types refined by condition as the element types
+  of the scheduler's tables, linear ownership so a refinement cannot go
+  stale through an alias, and a sum type again for any queue of mixed
+  frames. Every design checks the pairing at run time; what differs is
+  which side checks, and whether the body writes arms that cannot run.
+* *A resume per condition is a code path per condition.* `resume<C>` needs
+  `C` statically, so a scheduler that does not know a frame's wait
+  statically queries it and dispatches, one arm per condition. Completion
+  I/O (io_uring and IOCP answer every operation with its result code),
+  game ticks (every task resumed with the frame's `dt`) and broadcasts
+  (draining a server, replaying a trace in a test) each become an arm per
+  condition where `resume(f, x)` was one call, or fold their waits into one
+  condition answered by the shared type, which gives up the per-wait typing
+  the conditions were for.
+* *Few waits are 1:1 once failures count.* Cancel, Hangup, Timeout and
+  Shutdown answer most waits. A per-wait answer type repeats the shared
+  failures in each answer (the proposal's `FileResult { Ready, Hangup }`)
+  or moves them into builtins the language owns (its `cancel`).
+* *What the declarations add is already here.* A helper coroutine is a
+  per-wait signature: `coro fn readable(fd: i64) -> bool` has a name, a
+  payload, a typed result and a place for documentation, costs nothing to
+  call (4.4, 6.6), and hides `Wait` and `Event` from the code above it
+  (5). Handling each `Wait` variant once for several resume sites is a set
+  of case functions (§8.2), which is what the `on_suspend` overloads are,
+  called explicitly instead of found by the resume. The proposal itself is
+  typed algebraic effects (an operation `A -> B`, a handler per operation,
+  the continuation as an owned task) restricted to stackless frames, and it
+  brings their costs: a new kind of declaration, a set of conditions per
+  coroutine inferred through library call trees, and missing-handler
+  errors that point into library code.
+
+What is left is the one raw yield inside each helper, which `as` narrows
+(4.3): the body is typed per yield with no dead arms, the scheduler keeps
+one `resume(f, x)`, a wrong answer aborts at the resume rather than being
+absorbed, and an answer no yield accepts is a compile error when it is a
+literal. It needs no declaration beyond the clause, works with any
+existing enum (6.7's `io::Event` included), and is per yield, so one wait
+can accept less than another of the same kind. Lists on the `Wait`
+variants (`Readable { fd: i64 } -> Ready, Hangup, Cancel`) would write the
+pairing into the protocol type and narrow every yield of that variant
+alike, with the same resume check; they are the fallback if per-yield
+lists prove too scattered to document a protocol, at the cost of
+coroutine-only syntax on enums. The proposal's other parts, owned frames
+with `cancel` and coroutines inferred rather than declared, are separate
+questions: ownership.md §5 works out the first, 3.6 the second.
 
 ## 7. The community `suspend_fn` sketch
 
@@ -1216,17 +1339,19 @@ the relaxation of 6.4, by §3.9's values with self-relative references.
    built and tests the claim of 1.1 that the per-event cost is a switch and
    a few loads. Replicate the patrol numbers on this machine too.
 3. **Checker.** Parse `coro fn`, the `yield`/`resume` clauses and the
-   `yield` expression; the frame type as a struct instance built from the
+   `yield` expression with its `as` list, typed as the variant or the
+   narrowed ADT (4.3); the frame type as a struct instance built from the
    parameters plus the hoisted locals (R3's syntactic liveness, reusing the
    shrink rules' `blockpos` scan); R1 and R2 by reusing `CycleCallTemps`,
    `CheckCycleInit` and `Node::nftemp` with yields as the marked calls; R4
    as the return check on roots at each yield; R5 to R8 as the simple
    rejections they are; the `resume`/`result` builtins specialized per
-   frame type and roots (4.11); error messages that name the local and the
-   yield.
+   frame type and roots (4.11), rejecting a literal answer that no yield's
+   `as` list accepts; error messages that name the local and the yield.
 4. **Codegen.** The frame struct beside the other generated types; one
    resume function per frame instantiation with the switch and labels,
-   copy-in/copy-out at the segment boundaries; splicing of called
+   copy-in/copy-out at the segment boundaries, the `as` test in each
+   yield's case (4.12); splicing of called
    coroutines first (it needs no second tag), the nested form after, chosen
    by the optimizer's inlining policy; `gs_sp` and the watermark
    discipline unchanged. `--frames` listing each frame's size and hoisted
@@ -1236,7 +1361,8 @@ the relaxation of 6.4, by §3.9's values with self-relative references.
    HOFs, the R2 rejection of `exception::try` around a yield, a frame
    through a queue, a
    `from_bytes` of a frame pool, re-entry and finished-resume aborts in
-   debug.
+   debug, a wrong answer aborting at its resume with both locations, and a
+   `match` over a narrowed yield that needs no `_`.
 6. **Networking track** (independent of 1 to 5, and a prerequisite for the
    server): sockets, nonblocking I/O and a readiness poll in `os` or a new
    `net` module as `extern fn`s over the runtime, portable (`poll`) first,
@@ -1253,6 +1379,8 @@ the relaxation of 6.4, by §3.9's values with self-relative references.
 
 * Whether the resume value should be declared in the header (`resume X`),
   marked on a parameter, or dropped in favor of `var` fields (6.3, 6.9).
+* Whether `as` lists should also be allowed on the `Wait` variants (6.10),
+  once there are protocols that want the pairing written in one place.
 * Whether parameters should be visible as frame fields at all, or the
   frame should be opaque apart from `resume` and `result`. Visible fields
   are convenient (the loop reads `tasks[i].c` to free the connection) and
@@ -1260,9 +1388,10 @@ the relaxation of 6.4, by §3.9's values with self-relative references.
 * `defer` across a yield (R5): it could be kept in the frame as a flag and
   run at the block's exit in whichever resume reaches it, at one byte and
   one branch per `defer`. Wait for a use. [ownership.md §5](ownership.md#5-coroutines)
-  works out what an `own` qualifier would add here, a frame that can be
-  neither dropped nor copied and a `cancel` that runs the pending defers;
-  that is a separate decision, and this design stands without it.
+  works out what the `linear` qualifier (`own` in that note, its working
+  name) would add here, a frame that can be neither dropped nor copied and
+  a `cancel` that runs the pending defers; that is a separate decision, and
+  this design stands without it.
 * Large hoisted locals: copy-in/copy-out of a `u8[1024]` local per resume
   is 2 KB of traffic. The 6.4 relaxation (in-place slots) or a size
   threshold would address it; the workaround today is to own the buffer
@@ -1274,16 +1403,175 @@ the relaxation of 6.4, by §3.9's values with self-relative references.
 * A `for x in gen` form and a `yield`-based iterator protocol for std's
   containers, once generators are in use.
 
+## 10. The first build, and what it found
+
+Branch `rfc-coroutines` (November 2026) builds sections 4.1 to 4.5 and 4.7
+to 4.12 far enough to write programs with: `samples/34_coro_patrol.goose`,
+`samples/35_coro_server.goose`, the fixtures of `test/coroutines/`, a
+rejection per rule in `test/errors_tc/coro_*.goose`. The rules as built are
+spec §7.16. This section records where the build differs from the sections
+above, what it cost, and what that says about the design.
+
+### 10.1 How it is built
+
+* **The frame is a struct** the parser declares beside the function: the
+  parameters as fields, and one hidden field whose type is a per-instance
+  state struct (the tag, the results, a slot per hoisted local).
+* **The body is the frame type's resume function**: an ordinary function
+  `(frame: f&, x: X) -> Y, bool` sharing the coroutine's body, checked as
+  a specialization per call site like any other. `resume(f, x)` is a call
+  of it, `result(f)` a call of a small function reading the result slots.
+* **A yield stores and loads.** Each yield carries, per hoisted local, an
+  assignment into its slot and a read back, which the checker builds and
+  then checks as it checks any assignment. In C the locals are C locals
+  between two yields (copy-in/copy-out, 4.12).
+* **A call of a coroutine** is rewritten by the checker into the block
+  `{ var sub = g { args }; loop { let y, more = resume(sub, x); if !more
+  { break; } yield y; } result(sub) }`: the nested form of 4.4, with `sub`
+  a hoisted local like any other.
+
+### 10.2 What matched the design
+
+* **"A frame is a struct, a resume is a call" carried almost everything.**
+  The store rule checks the slot assignments, which is R4 and 4.8 with no
+  new rule; root classes, writability, `in pool` links and read-back work
+  on frames as on structs; a frame in a `slot_pool`, a field, a queue
+  message needed no code. The recursion rule (2.2) rejects a coroutine
+  resuming its own type because the resume functions form a cycle.
+* **R1, R2 and R5** are the existing scans with a yield as the marked
+  point. **R3** is the existing syntactic liveness (`UsedAfter`).
+* **Narrowing with `as`** (4.3) is small: a list on the yield node, a tag
+  test after the resume label, and one more input to `match`'s coverage.
+* **Design A of [ownership.md](ownership.md) 5.2** is what is built, and it
+  holds: a frame keeps no linear value, a task holds the handles of its
+  connection and of its frame's slot, and what a coroutine keeps across a
+  wait is parked in a linear field of the connection
+  (`test/coroutines/coro_task_table.goose`). Forgetting either release,
+  dropping or copying a task, and releasing a connection without emptying
+  the parked field are compile errors. What a handle does not say is in
+  `coro_frame_borrows.goose`: a frame copied out of its slot runs on beside
+  the original, and a frame resumed after its connection's slot was
+  released and taken again runs on the slot's new element.
+* **The C** is the switch and labels of 4.12, and the C compiler sees
+  through it: a generator's loop folds as the hand-written one does, and
+  three coroutines calling each other cost what one does (10.4).
+
+### 10.3 Where the build differs
+
+1. **The layout check (4.11) is the part that fits least.** 4.11 fixes the
+   layout "when the type is first used, by checking the body once
+   standalone". The checker needs facts about a frame type wherever the
+   type is used (is it flat, does it hold references, index types, its
+   class), those facts depend on the hoisted locals, and so the body is
+   checked at the first use: inside a global's declaration, a struct's
+   validation, or the middle of another body. That check then saw the
+   state of the place it ran in. A body naming a global declared later was
+   refused as reading it before its initializer; the body's effects would
+   have been held against the caller's live references. The build now runs
+   the layout check as a root of its own with every typed global taken as
+   initialized, and keeps the specializations it makes apart from the
+   program's. What is left: a body naming a later global *without a type
+   annotation* is an error, and every coroutine's body is checked at least
+   twice. See 10.5 for the change that would remove the problem.
+2. **R8 is narrower.** As written, operands evaluated before a yield are
+   "kept, since they are fixed by R2". Keeping them means spilling
+   compiler temporaries into the frame, which the build does not do: a
+   yield stands only where nothing evaluated waits for it (spec §7.16,
+   item 5). In practice this costs a `let` now and then (`f(a, yield b)`).
+3. **Copy-in/copy-out is required, not a choice** (6.5 presents it as
+   one). Bounds-check elimination and narrowing hold facts about locals;
+   a slot in the frame is storage its owner can overwrite while the body
+   runs (through a call that reaches the frame's holder), so a local read
+   in place could not carry those facts. The price is measured in 10.4.
+4. **What codegen caches across statements had to be found and turned
+   off** in resume functions: cached stack tops, reference aliases, large
+   fixed values kept on the stack, divisor and view hoists out of loops
+   that yield, duplicated loop bodies. A `for` that yields counts in
+   hidden variables of its own, and walks only a sequence named by a path.
+   Each was found by a wrong program, not by a rule, which is the build's
+   main correctness risk; a debug build now overwrites the C stack before
+   each resume so that a C local read across a yield is garbage in every
+   test run rather than whatever the last resume left there.
+5. **Calls of coroutines are the nested form only**, not spliced. The
+   sub-frame is a hoisted local, so it is copied out and in at each of the
+   outer coroutine's yields; after C inlining this measured free (10.4),
+   so splicing has no case yet.
+6. **Yielding blocks (4.6) are not built.** The block is inlined into the
+   function it is passed to, whose own locals would have to join the
+   frame, and whose statement the yield interrupts (item 2 again). This is
+   the largest missing piece: `each_rev(xs) { yield w; }` is the natural
+   way to write a generator over a container.
+7. **`from_bytes` of frames is rejected**, against 4.9. A range check of
+   the tag does not establish what the body's code assumes of its slots at
+   that tag (an index proven in range, a narrowed optional). `to_bytes`
+   works.
+8. **Not built**: `return ... from` out of a coroutine, a `return` inside
+   a block finishing one, overloads of a `coro fn`, a nested `coro fn`,
+   linear values across a yield (design A of ownership.md 5.2 is the one
+   in force), frame slots overlapped by liveness, a `--frames` listing.
+
+### 10.4 What a resume costs
+
+`bench/coro/resume_cost.goose`, 1024 frames resumed in turn, 40000 rounds,
+clang 22 `-O2` on x86-64 Windows: a coroutine with five hoisted locals
+takes 2.5 ns a resume, the same script as a hand-written state machine
+(the locals as struct fields, updated in place) 1.4 ns, and the script
+split over three coroutines that call each other 2.6 ns.
+
+So nesting is free once the C compiler has inlined the resume functions,
+and the cost over hand-written code is the copy-out and copy-in of every
+hoisted local at every yield: six stores, six loads, three parameter loads
+and the tag, about five cycles. Two cheap refinements would recover most
+of it: store only the locals assigned since they were loaded, and load
+only those read before the next yield.
+
+### 10.5 What to settle before this leaves the branch
+
+* **Make the checker never need the layout.** If every fact the checker
+  asks of a frame type follows from the header (the parameters, `Y`, `X`
+  and the results), the hoisted locals matter to code generation alone,
+  the layout can be whatever the first real check of the body finds, and
+  item 1 disappears with its machinery. That needs one stronger rule: a
+  reference kept across a yield leads from a *parameter* (today it may
+  also lead to a global the frame's type does not mention, which is why
+  flatness needs the layout), and an answer for index-typed locals. This
+  is a rule change, so it is cheaper now than after programs exist.
+* **The first resume's value is dropped.** `resume(f, x)` on a new frame
+  starts the body and `x` is never seen, though the checker still demands
+  it and checks it against the yields' `as` lists. Every loop over frames
+  has to pass something. Either the first resume takes no value (a
+  separate `start`), or the body can read it.
+* **`as` after a yield's value is the yield's**, so `yield x as i64` is an
+  error and the cast needs parentheses. The alternatives of 6.10 avoid the
+  collision; with this syntax the error message is the mitigation.
+* **A frame cannot be asked whether it has finished.** Resuming a finished
+  one aborts, so a loop over a pool of frames keeps a flag beside each. A
+  `done(f)` builtin, or a resume that keeps returning `false`, would do.
+* **Aborts name the coroutine's line**, not the resume's, for a finished
+  frame; the resume site is the one the programmer needs.
+* **Parameters are fields**, so they follow field rules: a slice parameter
+  that should accept read-only data is declared `const`, where a
+  function's would be instantiated either way, and a `var` parameter is
+  shared with the frame's owner, read back at every resume.
+* **Re-entry (4.10) cannot happen**: a body that could resume its own
+  frame is a recursion, which is rejected. The debug build's "running" tag
+  is unreachable.
+* **Step 2 of section 8** is still owed: the measurement against other
+  languages' servers, which needs the networking track.
+
 ## References
 
 Spec and implementation sections referred to above:
 [§1.2 memory model](../goose_spec.md#12-memory-model),
 [§1.3 the stack invariant](../goose_spec.md#13-the-stack-invariant),
+[§3.11 index types](../goose_spec.md#311-index-and-bound-types),
 [§4.3 in-place construction](../goose_spec.md#43-the-in-place-construction-guarantee),
 [§5.4 reusable arrays](../goose_spec.md#54-reusable-arrays-safe-allocation-escape-hatch),
 [§7.6 static function values](../goose_spec.md#76-static-function-values),
 [§7.8 recursion](../goose_spec.md#78-recursion),
 [§7.9 `return … from`](../goose_spec.md#79-return--from-long-distance-return),
+[§8.1 `match`](../goose_spec.md#81-match),
+[§8.2 case functions](../goose_spec.md#82-case-functions-match-as-an-overload-set),
 [§9.2 roots](../goose_spec.md#92-roots-and-the-depth-check),
 [§10.3 stack assignment](../goose_spec.md#103-stack-assignment-deterministic-recipe),
 [§11.2 concurrency](../goose_spec.md#112-concurrency),
@@ -1347,3 +1635,4 @@ Spec and implementation sections referred to above:
 [iouring]: https://kernel.dk/io_uring.pdf "Axboe: Efficient IO with io_uring"
 [wasm-switch]: https://github.com/WebAssembly/stack-switching "WebAssembly stack-switching proposal"
 [bitspittle]: https://github.com/bitspittle/goose/blob/suspend-fn-proposal/docs/design/suspend_fn.md "bitspittle: suspend_fn proposal"
+[conditions]: https://github.com/bkietz/goose-resume-conditions "bkietz: Goose coroutines with resume conditions"

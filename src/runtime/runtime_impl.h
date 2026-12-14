@@ -26,6 +26,9 @@ static const char *gs_errmsgs[] = {
     "invalid array length",
     "slice not within this array",
     "slice pool span tree is corrupt",
+    "resume of a coroutine that has finished",
+    "resume of a coroutine that is running, or whose frame is corrupt",
+    "a coroutine was resumed with an answer its yield does not accept",
 };
 
 /* Ends the process with `code`, its streams flushed: exit() and every
@@ -67,8 +70,10 @@ static GS_TLS gs_contained *gs_contain;
    bytes at `msg` and the location after it. A contained worker's keeps the
    message, without the "goose runtime error: " every printed one starts
    with, and ends that worker; anything else's prints it and ends the
-   process. A NULL file is a check the runtime makes on its own, which has
-   no Goose location to print. */
+   process, under goose run -g with the Goose frames that led to it
+   after the message (gs_jit_trace, src/jit_runtime.c). A NULL file is a
+   check the runtime makes on its own, which has no Goose location to
+   print. */
 static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, int line) {
     static const char lead[] = "goose runtime error: ";
     int64_t pre = sizeof lead - 1;
@@ -94,6 +99,9 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
     }
     fwrite(text, 1, (size_t)(pre + len + loc), stderr);
     free(text);
+#ifdef GS_HOSTED_JIT
+    gs_jit_trace();
+#endif
     gs_end(1);
 }
 
@@ -208,8 +216,9 @@ typedef struct {
     gs_stack *stack;       /* Stable descriptor of the owning data stack. */
     /* Windows: one past the highest page the fault handler has
        committed, so gs_trim_memory releases only what was ever committed
-       rather than walking the whole reservation. Unused on POSIX, where
-       the kernel supplies pages on touch. */
+       rather than walking the whole reservation. Pages below it can still
+       be uncommitted: skipped by growth or decommitted by slice_pool's
+       trim. Unused on POSIX, where the kernel supplies pages on touch. */
     uint8_t *committed;
 } gs_region;
 static GS_TLS gs_region *gs_regions;
@@ -349,10 +358,15 @@ static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
         if ((uintptr_t)hit - (uintptr_t)r->base < r->size) {
             /* Within the usable part: commit another chunk (clamped to the
                region) and resume, or where the system has no more memory to
-               commit, say so. Within the gap: a data stack overran. */
+               commit, say so. A read below the commit mark (a page that was
+               skipped or decommitted by slice_pool's trim) commits only its
+               page, so a stale view does not take back the pages around it;
+               a write there still takes a chunk, as reuse writes on. Within
+               the gap: a data stack overran. */
             if (hit < r->base + r->usable) {
                 uint8_t *page = (uint8_t *)((size_t)hit & ~(gs_page_size - 1));
-                size_t n = GS_COMMIT_CHUNK;
+                size_t n = page < r->committed && ep->ExceptionRecord->ExceptionInformation[0] == 0
+                               ? gs_page_size : GS_COMMIT_CHUNK;
                 if (page + n > r->base + r->usable)
                     n = (size_t)(r->base + r->usable - page);
                 if (VirtualAlloc(page, n, MEM_COMMIT, PAGE_READWRITE)) {
@@ -449,6 +463,9 @@ static GS_NORETURN void gs_park(void) {
 #include <unistd.h>
 #include <signal.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 /* The calling thread's native stack, from GS_NATIVE_SLOP below its lowest
    usable address up to its top: a fault in there is that stack overflowing,
@@ -773,7 +790,42 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
     size_t slack = gs_grow_slack < usable / 2 ? gs_grow_slack : usable / 2;
     stack->lim = p + usable - slack;
-    return p;
+
+    /* Region bases agree in their low 16 or more address bits (Windows
+       reserves on 64 KB boundaries; mmap'd regions lie 2 GB + 1 MB apart),
+       so the same offset in two stacks does too. A loop storing to several
+       stacks in step then runs up to 2x slower (Zen 5, six f32 arrays),
+       though sharing a page offset alone costs nothing: bases 4 KB apart
+       run at full speed. A different 64-byte step per region within the
+       smallest page breaks the match. */
+    long colors = 4096 / 64;
+    size_t pad = (size_t)(i % colors) * 64;
+    return p + pad;
+}
+
+/* Returns the pages [start, start + len) of one region to the OS, which
+   reads them back as zeros; start and len are page-aligned. Windows
+   decommits, and the access-fault handler commits the pages again on the
+   next touch, anywhere in a region's usable part. Linux drops them from the
+   resident set at once. macOS replaces them with fresh anonymous memory
+   (gs_trim_memory says why). gs_trim_memory and slice_pool's trim
+   (gs_slice_pool_trim) share it. 0 means the OS refused. */
+static int gs_discard_pages(uintptr_t start, size_t len) {
+#if defined(__EMSCRIPTEN__)
+    /* Linear memory is never given back (gs_os_reserve), and Emscripten's
+       madvise does nothing: zero the pages, as the callers expect. */
+    memset((void *)start, 0, len);
+    return 1;
+#elif defined(_WIN32)
+    return VirtualFree((void *)start, len, MEM_DECOMMIT) != 0;
+#elif defined(__APPLE__)
+    return mmap((void *)start, len, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+#else
+    /* Linux walks only the page tables that were ever populated, so the
+       untouched rest of a reservation costs it little. */
+    return madvise((void *)start, len, MADV_DONTNEED) == 0;
+#endif
 }
 
 /* A growth check that failed (GS_GROWN, GS_ROOM): the report a fault in the
@@ -841,21 +893,13 @@ GS_API uint8_t gs_trim_memory(void) {
         if ((uintptr_t)r->committed < end) end = (uintptr_t)r->committed;
 #endif
         if (start >= end) continue;
-        size_t len = (size_t)(end - start);
+        if (!gs_discard_pages(start, (size_t)(end - start))) {
+            ok = 0;
+            continue;
+        }
 #ifdef _WIN32
-        /* The access-fault handler commits the pages again on growth. */
-        if (VirtualFree((void *)start, len, MEM_DECOMMIT))
-            r->committed = (uint8_t *)start;
-        else
-            ok = 0;
-#elif defined(__APPLE__)
-        if (mmap((void *)start, len, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
-            ok = 0;
-#else
-        /* Linux walks only the page tables that were ever populated, so the
-           untouched rest of the reservation costs it little. */
-        if (madvise((void *)start, len, MADV_DONTNEED)) ok = 0;
+        /* Everything from start up is decommitted now. */
+        r->committed = (uint8_t *)start;
 #endif
     }
     return (uint8_t)ok;
@@ -1377,12 +1421,24 @@ GS_API int64_t gs_spans_regrow(uint8_t *base, int64_t *n, uint8_t **top, int64_t
    Every x86-64 CPU has SSE2, so the comparisons test blocks of 16 bytes
    without any dispatch. The tables take SSSE3's pshufb, which the CPU is
    asked for as the runtime starts, and a search where either set is of kind
-   5 tests both by their tables. Without SSSE3 such a search, and on other
-   targets, under TinyCC (which has no intrinsics), or over fewer than 16
-   positions, every search, tests one byte at a time, a single byte by
-   memchr. No load reaches past the range: its last part is tested as the
-   range's last whole block, with the positions before it, already tested,
-   shifted out of the result.
+   5 tests both by their tables. Where the CPU has AVX2 and the operating
+   system saves its registers, which the runtime also asks as it starts, a
+   search over 32 positions or more tests blocks of 32 bytes instead, by
+   the same comparisons and tables (vpshufb looks up each 16-byte half in a
+   copy of the table), from the loops the 16-byte search is written with.
+   clang and gcc build those loops for AVX2 by a target attribute on their
+   functions alone, and MSVC builds AVX2 intrinsics in any function, so the
+   rest of the program is built for the target as before.
+   Every AArch64 CPU has NEON, whose TBL does the same lookups, so there
+   both tests run without dispatch. NEON has no movemask: a block's result
+   is narrowed to 4 bits a byte (shrn), which gives one 64-bit word with a
+   nibble for each byte, in order. Without
+   SSSE3 a search by the tables, and on other targets (and big-endian
+   AArch64, and MSVC for ARM64), under TinyCC (which has no intrinsics), or
+   over fewer than 16 positions, every search, tests one byte at a time, a
+   single byte by memchr. No load reaches past the range: its last part is
+   tested as the range's last whole block, with the positions before it,
+   already tested, shifted out of the result.
 
    The set is a ByteSet the program wrote, read here as a gs_byteset: may_alias
    keeps gcc's type-based alias analysis from taking those for two objects,
@@ -1427,6 +1483,10 @@ static int64_t gs_scan_pair_bytes(const uint8_t *p, int64_t np, const gs_byteset
 #else
 #include <cpuid.h>
 #endif
+#ifndef _M_ARM64EC
+#define GS_SCAN_AVX2 1
+#include <immintrin.h>
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 /* clang and gcc compile pshufb only into a function that asks for it. */
 #define GS_SSSE3 __attribute__((target("ssse3")))
@@ -1441,6 +1501,45 @@ static int gs_ctz32(unsigned x) {
 #endif
 
 static int gs_cpu_ssse3;
+#ifdef GS_SCAN_AVX2
+static int gs_cpu_avx2;
+
+/* CPUID's EAX to EDX for a leaf (subleaf 0), and XCR0. */
+static void gs_scan_cpuid(uint32_t leaf, uint32_t r[4]) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int v[4];
+    __cpuidex(v, (int)leaf, 0);
+    for (int i = 0; i < 4; i++) r[i] = (uint32_t)v[i];
+#else
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
+#endif
+}
+
+static uint32_t gs_scan_xcr0(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return (uint32_t)_xgetbv(0);
+#else
+    uint32_t lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    (void)hi;
+    return lo;
+#endif
+}
+
+/* AVX2 (leaf 7, EBX bit 5), with the operating system saving the XMM and
+   YMM registers (leaf 1's OSXSAVE and AVX, then XCR0's bits 1 and 2): a CPU
+   can have it where the system, or a hypervisor, has it off. */
+static int gs_scan_avx2_detect(void) {
+    uint32_t r[4];
+    gs_scan_cpuid(0, r);
+    if (r[0] < 7) return 0;
+    gs_scan_cpuid(1, r);
+    if ((r[2] & (1u << 27 | 1u << 28)) != (1u << 27 | 1u << 28)) return 0;
+    if ((gs_scan_xcr0() & 0x6) != 0x6) return 0;
+    gs_scan_cpuid(7, r);
+    return (r[1] >> 5) & 1;
+}
+#endif
 
 static void gs_scan_init(void) {
 #ifdef _WIN32
@@ -1450,6 +1549,9 @@ static void gs_scan_init(void) {
 #else
     unsigned a, b, c, d;
     gs_cpu_ssse3 = __get_cpuid(1, &a, &b, &c, &d) && ((c >> 9) & 1);
+#endif
+#ifdef GS_SCAN_AVX2
+    gs_cpu_avx2 = gs_cpu_ssse3 && gs_scan_avx2_detect();
 #endif
 }
 
@@ -1495,40 +1597,176 @@ static GS_INLINE __m128i gs_bsm_test(const gs_bsm *m, int k, __m128i x) {
    the bit for x's bits 4 to 6, which the entry has or not. */
 static GS_SSSE3 GS_INLINE __m128i gs_bsm_tables(const gs_bsm *m, __m128i x) {
     __m128i lo = _mm_shuffle_epi8(m->a, x);
-    __m128i hi = _mm_shuffle_epi8(m->b, _mm_xor_si128(x, _mm_set1_epi8((char)0x80)));
+    __m128i hi = _mm_shuffle_epi8(m->b, _mm_xor_si128(x, _mm_set1_epi8(-128)));
     __m128i bit = _mm_shuffle_epi8(m->c, _mm_and_si128(_mm_srli_epi16(x, 4), _mm_set1_epi8(7)));
     return _mm_cmpeq_epi8(_mm_and_si128(_mm_or_si128(lo, hi), bit), bit);
 }
 
 #define GS_LOAD(q) _mm_loadu_si128((const __m128i *)(q))
+#define GS_AND(x, y) _mm_and_si128(x, y)
 
-/* The block loop of a search over n >= 16 positions for the bytes TEST
-   finds in a block. */
-#define GS_ANY_LOOP(TEST)                                                              \
+/* A block's members as a mask, bit i for byte i; GS_BMASK_DROP removes the
+   first k positions and GS_BMASK_FIRST is the first that is left. */
+typedef unsigned gs_bmask;
+#define GS_BMASK(v) ((unsigned)_mm_movemask_epi8(v))
+#define GS_BMASK_DROP(m, k) ((m) >> (k))
+#define GS_BMASK_FIRST(m) gs_ctz32(m)
+
+#ifdef GS_SCAN_AVX2
+/* clang and gcc end a function built for AVX2 with vzeroupper, which
+   spares the SSE code after it the upper halves' transition; under MSVC
+   the search clears them itself (GS_AVX2_END) once the AVX2 loop returns. */
+#if defined(__GNUC__) || defined(__clang__)
+#define GS_AVX2 __attribute__((target("avx2")))
+#define GS_AVX2_END() ((void)0)
+#else
+#define GS_AVX2
+#define GS_AVX2_END() _mm256_zeroupper()
+#endif
+
+/* The same tests on 32 bytes: a set's registers hold its 16-byte ones
+   twice, which for the tables is a copy for each half's lookups. */
+typedef struct { __m256i a, b, c, flip; } gs_bsm32;
+
+static GS_AVX2 GS_INLINE void gs_bsm32_init(gs_bsm32 *m, const gs_byteset *s, int tables) {
+    gs_bsm h;
+    gs_bsm_init(&h, s, tables);
+    m->a = _mm256_broadcastsi128_si256(h.a);
+    m->b = _mm256_broadcastsi128_si256(h.b);
+    m->c = _mm256_broadcastsi128_si256(h.c);
+    m->flip = _mm256_broadcastsi128_si256(h.flip);
+}
+
+static GS_AVX2 GS_INLINE __m256i gs_bsm32_test(const gs_bsm32 *m, int k, __m256i x) {
+    __m256i r, t;
+    if (k == 1) {
+        r = _mm256_cmpeq_epi8(x, m->a);
+    } else if (k == 2) {
+        r = _mm256_or_si256(_mm256_cmpeq_epi8(x, m->a), _mm256_cmpeq_epi8(x, m->b));
+    } else if (k == 3) {
+        r = _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(x, m->a), _mm256_cmpeq_epi8(x, m->b)),
+                            _mm256_cmpeq_epi8(x, m->c));
+    } else {
+        t = _mm256_sub_epi8(x, m->a);
+        r = _mm256_cmpeq_epi8(_mm256_min_epu8(t, m->b), t);
+    }
+    return _mm256_xor_si256(r, m->flip);
+}
+
+static GS_AVX2 GS_INLINE __m256i gs_bsm32_tables(const gs_bsm32 *m, __m256i x) {
+    __m256i lo = _mm256_shuffle_epi8(m->a, x);
+    __m256i hi = _mm256_shuffle_epi8(m->b, _mm256_xor_si256(x, _mm256_set1_epi8((char)0x80)));
+    __m256i bit =
+        _mm256_shuffle_epi8(m->c, _mm256_and_si256(_mm256_srli_epi16(x, 4), _mm256_set1_epi8(7)));
+    return _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_or_si256(lo, hi), bit), bit);
+}
+
+#define GS_LOAD32(q) _mm256_loadu_si256((const __m256i *)(q))
+#define GS_AND32(x, y) _mm256_and_si256(x, y)
+#define GS_BMASK32(v) ((unsigned)_mm256_movemask_epi8(v))
+#endif
+
+#elif !defined(__TINYC__) && defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define GS_SCAN_NEON 1
+#include <arm_neon.h>
+#define GS_SSSE3
+
+static void gs_scan_init(void) {}
+
+typedef struct { uint8x16_t a, b, c, flip; } gs_bsm;
+
+static const uint8_t gs_bsm_bits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+
+static GS_INLINE void gs_bsm_init(gs_bsm *m, const gs_byteset *s, int tables) {
+    if (tables) {
+        m->a = vld1q_u8(s->lo);
+        m->b = vld1q_u8(s->hi);
+        m->c = vld1q_u8(gs_bsm_bits);
+        m->flip = vdupq_n_u8(0);
+    } else {
+        m->a = vdupq_n_u8(s->bytes[0]);
+        m->b = vdupq_n_u8(s->bytes[1]);
+        m->c = vdupq_n_u8(s->bytes[2]);
+        m->flip = vdupq_n_u8(s->invert ? 0xff : 0);
+    }
+}
+
+/* As the SSE2 gs_bsm_test: the members among the 16 bytes of x, as 0xff
+   bytes, for a set of kind k from 1 to 4. */
+static GS_INLINE uint8x16_t gs_bsm_test(const gs_bsm *m, int k, uint8x16_t x) {
+    uint8x16_t r;
+    if (k == 1) {
+        r = vceqq_u8(x, m->a);
+    } else if (k == 2) {
+        r = vorrq_u8(vceqq_u8(x, m->a), vceqq_u8(x, m->b));
+    } else if (k == 3) {
+        r = vorrq_u8(vorrq_u8(vceqq_u8(x, m->a), vceqq_u8(x, m->b)), vceqq_u8(x, m->c));
+    } else {
+        r = vcleq_u8(vsubq_u8(x, m->a), m->b);
+    }
+    return veorq_u8(r, m->flip);
+}
+
+/* The same by the tables. TBL gives 0 for an index of 16 or more, so
+   masking x with 0x8f looks up lo[x & 15] where x < 128 and gives 0 where
+   not, and the same of x ^ 0x80 looks up hi[x & 15] where x >= 128. */
+static GS_INLINE uint8x16_t gs_bsm_tables(const gs_bsm *m, uint8x16_t x) {
+    uint8x16_t low4 = vdupq_n_u8(0x8f);
+    uint8x16_t lo = vqtbl1q_u8(m->a, vandq_u8(x, low4));
+    uint8x16_t hi = vqtbl1q_u8(m->b, vandq_u8(veorq_u8(x, vdupq_n_u8(0x80)), low4));
+    uint8x16_t bit = vqtbl1q_u8(m->c, vshrq_n_u8(x, 4));
+    return vceqq_u8(vandq_u8(vorrq_u8(lo, hi), bit), bit);
+}
+
+#define GS_LOAD(q) vld1q_u8(q)
+#define GS_AND(x, y) vandq_u8(x, y)
+
+/* A block's members as a mask, the nibble i (4 bits) for byte i: shifting
+   each 16-bit lane right by 4 and keeping its low byte (shrn) takes the high
+   nibble of the lane's first byte and the low nibble of its second. */
+typedef uint64_t gs_bmask;
+static GS_INLINE uint64_t gs_bmask_neon(uint8x16_t v) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(v), 4)), 0);
+}
+#define GS_BMASK(v) gs_bmask_neon(v)
+#define GS_BMASK_DROP(m, k) ((m) >> (4 * (k)))
+#define GS_BMASK_FIRST(m) (__builtin_ctzll(m) >> 2)
+
+#else
+static void gs_scan_init(void) {}
+#endif
+
+#if defined(GS_SCAN_SSE2) || defined(GS_SCAN_NEON)
+/* The block loop of a search over n >= W positions for the bytes TEST
+   finds in a block of W bytes, which LOAD loads and MASK turns into a
+   gs_bmask. */
+#define GS_ANY_LOOP_W(TEST, W, LOAD, MASK)                                             \
     int64_t i = 0;                                                                     \
-    unsigned k;                                                                        \
-    for (; i + 16 <= n; i += 16) {                                                     \
-        k = (unsigned)_mm_movemask_epi8(TEST(GS_LOAD(p + i)));                         \
-        if (k) return i + gs_ctz32(k);                                                 \
+    gs_bmask k;                                                                        \
+    for (; i + (W) <= n; i += (W)) {                                                   \
+        k = MASK(TEST(LOAD(p + i)));                                                   \
+        if (k) return i + GS_BMASK_FIRST(k);                                           \
     }                                                                                  \
     if (i == n) return -1;                                                             \
-    k = (unsigned)_mm_movemask_epi8(TEST(GS_LOAD(p + n - 16))) >> (16 - (n - i));      \
-    return k ? i + gs_ctz32(k) : -1;
+    k = GS_BMASK_DROP(MASK(TEST(LOAD(p + n - (W)))), (W) - (n - i));                   \
+    return k ? i + GS_BMASK_FIRST(k) : -1;
 
-/* The same over np >= 16 positions for two sets, d bytes apart. */
-#define GS_PAIR_LOOP(TESTA, TESTB)                                                     \
+/* The same over np >= W positions for two sets, d bytes apart. */
+#define GS_PAIR_LOOP_W(TESTA, TESTB, W, LOAD, MASK, AND)                               \
     int64_t i = 0;                                                                     \
-    unsigned k;                                                                        \
-    for (; i + 16 <= np; i += 16) {                                                    \
-        k = (unsigned)_mm_movemask_epi8(                                               \
-            _mm_and_si128(TESTA(GS_LOAD(p + i)), TESTB(GS_LOAD(p + i + d))));          \
-        if (k) return i + gs_ctz32(k);                                                 \
+    gs_bmask k;                                                                        \
+    for (; i + (W) <= np; i += (W)) {                                                  \
+        k = MASK(AND(TESTA(LOAD(p + i)), TESTB(LOAD(p + i + d))));                     \
+        if (k) return i + GS_BMASK_FIRST(k);                                           \
     }                                                                                  \
     if (i == np) return -1;                                                            \
-    k = (unsigned)_mm_movemask_epi8(_mm_and_si128(TESTA(GS_LOAD(p + np - 16)),         \
-                                                  TESTB(GS_LOAD(p + np - 16 + d))))    \
-        >> (16 - (np - i));                                                            \
-    return k ? i + gs_ctz32(k) : -1;
+    k = GS_BMASK_DROP(MASK(AND(TESTA(LOAD(p + np - (W))), TESTB(LOAD(p + np - (W) + d)))), \
+                      (W) - (np - i));                                                 \
+    return k ? i + GS_BMASK_FIRST(k) : -1;
+
+#define GS_ANY_LOOP(TEST) GS_ANY_LOOP_W(TEST, 16, GS_LOAD, GS_BMASK)
+#define GS_PAIR_LOOP(TESTA, TESTB) GS_PAIR_LOOP_W(TESTA, TESTB, 16, GS_LOAD, GS_BMASK, GS_AND)
 
 #define GS_TEST_S(x) gs_bsm_test(&ms, ks, x)
 #define GS_TEST_A(x) gs_bsm_test(&ma, ka, x)
@@ -1576,7 +1814,8 @@ static int64_t gs_scan_any_blocks(const uint8_t *p, int64_t n, const gs_byteset 
 }
 
 #define GS_PAIR_CASE(ka, kb) \
-    case (ka) * 4 + (kb): return gs_scan_pair_k(p, np, a, d, b, ka, kb);
+    case (ka) * 4 + (kb): return GS_PAIR_K(p, np, a, d, b, ka, kb);
+#define GS_PAIR_K gs_scan_pair_k
 
 static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_byteset *a, int64_t d,
                                    const gs_byteset *b) {
@@ -1588,18 +1827,86 @@ static int64_t gs_scan_pair_blocks(const uint8_t *p, int64_t np, const gs_bytese
         default: return gs_scan_pair_k(p, np, a, d, b, 4, 4);
     }
 }
+#undef GS_PAIR_K
 
-#else
-static void gs_scan_init(void) {}
+#ifdef GS_SCAN_AVX2
+/* The 32-byte search, for n or np >= 32 on a CPU with AVX2. */
+#define GS_TEST32_S(x) gs_bsm32_test(&ms, ks, x)
+#define GS_TEST32_A(x) gs_bsm32_test(&ma, ka, x)
+#define GS_TEST32_B(x) gs_bsm32_test(&mb, kb, x)
+#define GS_TABLES32_S(x) gs_bsm32_tables(&ms, x)
+#define GS_TABLES32_A(x) gs_bsm32_tables(&ma, x)
+#define GS_TABLES32_B(x) gs_bsm32_tables(&mb, x)
+
+static GS_AVX2 GS_INLINE int64_t gs_scan_any_k32(const uint8_t *p, int64_t n, const gs_byteset *s,
+                                                 int ks) {
+    gs_bsm32 ms;
+    gs_bsm32_init(&ms, s, 0);
+    GS_ANY_LOOP_W(GS_TEST32_S, 32, GS_LOAD32, GS_BMASK32)
+}
+
+static GS_AVX2 int64_t gs_scan_any_tables32(const uint8_t *p, int64_t n, const gs_byteset *s) {
+    gs_bsm32 ms;
+    gs_bsm32_init(&ms, s, 1);
+    GS_ANY_LOOP_W(GS_TABLES32_S, 32, GS_LOAD32, GS_BMASK32)
+}
+
+static GS_AVX2 GS_INLINE int64_t gs_scan_pair_k32(const uint8_t *p, int64_t np, const gs_byteset *a,
+                                                  int64_t d, const gs_byteset *b, int ka, int kb) {
+    gs_bsm32 ma, mb;
+    gs_bsm32_init(&ma, a, 0);
+    gs_bsm32_init(&mb, b, 0);
+    GS_PAIR_LOOP_W(GS_TEST32_A, GS_TEST32_B, 32, GS_LOAD32, GS_BMASK32, GS_AND32)
+}
+
+static GS_AVX2 int64_t gs_scan_pair_tables32(const uint8_t *p, int64_t np, const gs_byteset *a,
+                                             int64_t d, const gs_byteset *b) {
+    gs_bsm32 ma, mb;
+    gs_bsm32_init(&ma, a, 1);
+    gs_bsm32_init(&mb, b, 1);
+    GS_PAIR_LOOP_W(GS_TABLES32_A, GS_TABLES32_B, 32, GS_LOAD32, GS_BMASK32, GS_AND32)
+}
+
+static GS_AVX2 int64_t gs_scan_any_blocks32(const uint8_t *p, int64_t n, const gs_byteset *s) {
+    switch (s->kind) {
+        case 1: return gs_scan_any_k32(p, n, s, 1);
+        case 2: return gs_scan_any_k32(p, n, s, 2);
+        case 3: return gs_scan_any_k32(p, n, s, 3);
+        default: return gs_scan_any_k32(p, n, s, 4);
+    }
+}
+
+#define GS_PAIR_K gs_scan_pair_k32
+static GS_AVX2 int64_t gs_scan_pair_blocks32(const uint8_t *p, int64_t np, const gs_byteset *a,
+                                             int64_t d, const gs_byteset *b) {
+    switch (a->kind * 4 + b->kind) {
+        GS_PAIR_CASE(1, 1) GS_PAIR_CASE(1, 2) GS_PAIR_CASE(1, 3) GS_PAIR_CASE(1, 4)
+        GS_PAIR_CASE(2, 1) GS_PAIR_CASE(2, 2) GS_PAIR_CASE(2, 3) GS_PAIR_CASE(2, 4)
+        GS_PAIR_CASE(3, 1) GS_PAIR_CASE(3, 2) GS_PAIR_CASE(3, 3) GS_PAIR_CASE(3, 4)
+        GS_PAIR_CASE(4, 1) GS_PAIR_CASE(4, 2) GS_PAIR_CASE(4, 3)
+        default: return gs_scan_pair_k32(p, np, a, d, b, 4, 4);
+    }
+}
+#undef GS_PAIR_K
+#endif
 #endif
 
 GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set) {
     const gs_byteset *s = (const gs_byteset *)set;
     if (n <= 0) return -1;
     if (s->kind == 0) return s->invert ? 0 : -1;
+#ifdef GS_SCAN_AVX2
+    if (n >= 32 && gs_cpu_avx2) {
+        int64_t r = s->kind != 5 ? gs_scan_any_blocks32(p, n, s) : gs_scan_any_tables32(p, n, s);
+        GS_AVX2_END();
+        return r;
+    }
+#endif
 #ifdef GS_SCAN_SSE2
     if (n >= 16 && s->kind != 5) return gs_scan_any_blocks(p, n, s);
     if (n >= 16 && gs_cpu_ssse3) return gs_scan_any_tables(p, n, s);
+#elif defined(GS_SCAN_NEON)
+    if (n >= 16) return s->kind != 5 ? gs_scan_any_blocks(p, n, s) : gs_scan_any_tables(p, n, s);
 #endif
     return gs_scan_any_bytes(p, n, s);
 }
@@ -1612,11 +1919,47 @@ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t 
     /* A set of every byte leaves a search for the other. */
     if (sa->kind == 0) return sa->invert ? gs_scan_any(p + d, np, sb) : -1;
     if (sb->kind == 0) return sb->invert ? gs_scan_any(p, np, sa) : -1;
+#ifdef GS_SCAN_AVX2
+    if (np >= 32 && gs_cpu_avx2) {
+        int64_t r = sa->kind != 5 && sb->kind != 5 ? gs_scan_pair_blocks32(p, np, sa, d, sb)
+                                                   : gs_scan_pair_tables32(p, np, sa, d, sb);
+        GS_AVX2_END();
+        return r;
+    }
+#endif
 #ifdef GS_SCAN_SSE2
     if (np >= 16 && sa->kind != 5 && sb->kind != 5) return gs_scan_pair_blocks(p, np, sa, d, sb);
     if (np >= 16 && gs_cpu_ssse3) return gs_scan_pair_tables(p, np, sa, d, sb);
+#elif defined(GS_SCAN_NEON)
+    if (np >= 16) {
+        if (sa->kind != 5 && sb->kind != 5) return gs_scan_pair_blocks(p, np, sa, d, sb);
+        return gs_scan_pair_tables(p, np, sa, d, sb);
+    }
 #endif
     return gs_scan_pair_bytes(p, np, sa, d, sb);
+}
+
+/* The 64 MB of CMakeLists.txt's goose_main_stack. Linux does not reserve the
+   main thread's stack at link time: it grows until the soft RLIMIT_STACK,
+   often 8 MB where the process was started. This raises it for an executable
+   when the hard limit allows, without lowering a higher soft limit or
+   exceeding the hard limit. goose's main (main.cpp) and a built program's
+   generated main call this; a C host of a --shared library does not. */
+GS_API void gs_raise_main_stack(void) {
+#ifdef __linux__
+    struct rlimit rl;
+    const rlim_t want = (rlim_t)64 << 20;
+    if (getrlimit(RLIMIT_STACK, &rl)) return;
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < want) {
+        if (rl.rlim_cur < rl.rlim_max) {
+            rl.rlim_cur = rl.rlim_max;
+            (void)setrlimit(RLIMIT_STACK, &rl);
+        }
+    } else if (rl.rlim_cur < want) {
+        rl.rlim_cur = want;
+        (void)setrlimit(RLIMIT_STACK, &rl);
+    }
+#endif
 }
 
 GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
@@ -1669,6 +2012,8 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
     #endif
     gs_regions_init();
     gs_regions_begin(mainregions);
+    /* An executable's main has already raised the limit; a C host of a
+       --shared library has not. Record the bounds as they stand. */
     gs_native_stack_init();
     gs_scan_init();
     #ifdef __EMSCRIPTEN__

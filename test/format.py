@@ -28,6 +28,12 @@ GOLDEN = [
      "fn f<T>(x:T)->bool{let p=Pair<i64,Foo<Bar<i64>>>{1,g<i64>(2)};x<y&&y>z}\n",
      "struct Pair<A, B> { a: A, b: B }\n"
      "fn f<T>(x: T) -> bool { let p = Pair<i64, Foo<Bar<i64>>> { 1, g<i64>(2) }; x < y && y > z }\n"),
+    ("UFCS type arguments and field comparisons",
+     "fn f() -> bool { let n = x.f<i64,Foo<Bar<i64>>>(1).g<u8>(); x.y<z||z>x.y }\n",
+     "fn f() -> bool { let n = x.f<i64, Foo<Bar<i64>>>(1).g<u8>(); x.y < z || z > x.y }\n"),
+    ("generic variant constants",
+     "fn f() { let a = Opt<u8>.None; let b = Opt<u8>.Some{1}; if a==Opt<Opt<u8>>.None{} }\n",
+     "fn f() { let a = Opt<u8>.None; let b = Opt<u8>.Some { 1 }; if a == Opt<Opt<u8>>.None {} }\n"),
     ("types",
      "fn f(p: Node&<u32 in pool>, q: u8 [ : ], r: i32 [ > .. < ], s: Shape .. ?, t: u8[ ..16 ]) "
      "{ let x = y as ! u8; let z = w [1 ..] [.. ^1]; }\n",
@@ -50,6 +56,13 @@ GOLDEN = [
     ("closures and match arms",
      "fn f() { xs.each(){x=>print(x)}; let n = match k {1=>2,-1 .. 4=>3,_=>3}; }\n",
      "fn f() { xs.each() { x => print(x) }; let n = match k { 1 => 2, -1..4 => 3, _ => 3 }; }\n"),
+    ("yield, an operator in a coroutine and a name outside one",
+     "coro fn c(n:i64)->i64 yield i64 resume E{let a=yield(n+1)as(A,B);yield[n,2][0];yield -n;"
+     "yield;(yield n)+1}\n"
+     "fn f(){yield (1);}\n",
+     "coro fn c(n: i64) -> i64 yield i64 resume E { let a = yield (n + 1) as (A, B); yield [n, 2][0]; yield -n; "
+     "yield; (yield n) + 1 }\n"
+     "fn f() { yield(1); }\n"),
     ("trailing commas added",
      "struct P {\n    x: i64,\n    y: i64\n}\n"
      "enum E {\n    A,\n    B { v: i64 }\n}\n"
@@ -225,6 +238,14 @@ def check_cli(exe, root):
            code == 2 and "error" in err and bad.read_text() == "fn f( {\n" and
            good.read_text() == tidy, f"exit {code}: {out}{err}")
 
+    # A NUL byte is text the parse rejects, not the file's end that would
+    # leave the rest out of the rewrite. Not nul.goose: NUL is a device name on
+    # Windows, whatever the extension.
+    nul = write("nul_byte.goose", "fn f(){a;}\0\nfn g() {}\n")
+    code, out, err = run(exe, [nul])
+    expect("a file with a NUL byte", code == 2 and "NUL character" in err and
+           nul.read_bytes() == b"fn f(){a;}\0\nfn g() {}\n", f"exit {code}: {out}{err}")
+
     # A read-only file is not replaced.
     ro = write("ro.goose", messy)
     os.chmod(ro, stat.S_IREAD)
@@ -244,6 +265,26 @@ def check_cli(exe, root):
     code, out, err = run(exe, [], b"fn f( {\n")
     expect("standard input that does not parse", code == 2 and not out and "error" in err,
            f"exit {code}: {out}{err}")
+    # A read failure is not an empty source file.
+    if os.name == "posix":
+        with open(os.devnull, "wb") as unreadable:
+            r = subprocess.run([str(exe), "format", "-"], stdin=unreadable,
+                               capture_output=True, timeout=60)
+        expect("standard input read error",
+               r.returncode == 2 and not r.stdout and b"cannot read standard input" in r.stderr,
+               f"exit {r.returncode}: {r.stdout}{r.stderr}")
+
+    # Small writes may only fail when the stdio buffer is flushed. Check
+    # both formatted text and the paths printed by --check.
+    if Path("/dev/full").exists():
+        for args in (["-"], ["--check", "-"], ["--check", g]):
+            with open("/dev/full", "wb") as full:
+                r = subprocess.run([str(exe), "format", *args], input=messy.encode(),
+                                   stdout=full, stderr=subprocess.PIPE, timeout=60)
+            expect(f"standard output write error with {args}",
+                   r.returncode == 2 and b"cannot write standard output" in r.stderr,
+                   f"exit {r.returncode}: {r.stderr}")
+
     code, out, err = run(exe, ["-", f])
     expect("- with a file", code == 2, f"exit {code}: {out}{err}")
     code, out, err = run(exe, ["--nosuch"])
@@ -280,14 +321,58 @@ def check_docs(exe, root):
         raise RuntimeError(f"format: the documentation comments changed:\n{after}{err}\nnot:\n{before}")
 
 
+def check_deep_indent_cap(exe):
+    depth = 1000
+    src = "fn f() -> i64 {\n" + "(\n" * depth + "1\n" + ")\n" * depth + "}\n"
+    code, out, err = run(exe, [], src.encode("utf-8"))
+    if code != 0:
+        raise RuntimeError(f"format deep indentation: exit {code}: {err}")
+    text = out.decode("utf-8")
+    max_indent = max((len(line) - len(line.lstrip(" ")) for line in text.splitlines()), default=0)
+    if max_indent > 256:
+        raise RuntimeError(f"format deep indentation: {max_indent} > 256")
+    # At a 256-column cap this line-per-bracket case has about
+    # 2 * depth output lines. Bound the output linearly in depth.
+    linear_bound = 2 * depth * 256 + 4096
+    if len(out) > linear_bound:
+        raise RuntimeError(
+            f"format deep indentation output too large: {len(out)} > {linear_bound}"
+        )
+    code, again, err = run(exe, [], out)
+    if code != 0 or again != out:
+        raise RuntimeError("format deep indentation result is not idempotent")
+
+
+def check_deep_block_dump(exe, root):
+    """A deeply nested block's dump is linear in depth. The formatter's
+    self-check dumps its input and output in full, so an uncapped dump would
+    make formatting quadratic in time and memory."""
+    depth = 10000
+    src = root / "deep_blocks.goose"
+    src.write_text("fn main() { " + "{" * depth + "}" * depth + " }\n", encoding="utf-8")
+    code, out, err = tc.run_capture([exe, "check", "--dump", src], timeout=60)
+    if code != 0:
+        raise RuntimeError(f"format deep block dump: exit {code}:\n{err}")
+    # Two lines per block, each indented by no more than 256 columns plus its
+    # brace: linear in depth, not the ~4*depth^2 of an uncapped dump.
+    linear_bound = 2 * depth * (256 + 16) + 4096
+    if len(out) > linear_bound:
+        raise RuntimeError(f"format deep block dump too large: {len(out)} > {linear_bound}")
+    code, out, err = run(exe, [src])
+    if code != 0:
+        raise RuntimeError(f"format deep block dump: formatting failed: exit {code}:\n{err}")
+
+
 def check_format(exe, base):
     """Raises RuntimeError on a failure."""
+    check_deep_indent_cap(exe)
     for name, src, want in GOLDEN:
         check_golden(exe, name, src, want)
     base = Path(base).resolve()
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="format-", dir=base) as tmp:
         root = Path(tmp)
+        check_deep_block_dump(exe, root)
         check_cli(exe, root)
         check_docs(exe, root)
 
@@ -302,8 +387,8 @@ def check_format_sweep(exe, dirs):
     out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
     if r.returncode != 0:
         raise RuntimeError(f"format --verify (exit {r.returncode}):\n{out}{err}")
-    broken = {"test/lsp/broken_decls.goose", "test/lsp/complete.goose", "test/lsp/exemplar.goose",
-              "test/syntax/lexer_tokens.goose"}
+    broken = {"test/lsp/broken_decls.goose", "test/lsp/builtins.goose", "test/lsp/complete.goose",
+              "test/lsp/exemplar.goose", "test/syntax/lexer_tokens.goose"}
     repo = Path(__file__).resolve().parent.parent
     for line in out.splitlines():
         if not line.startswith("skip "):

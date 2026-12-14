@@ -47,8 +47,8 @@
 // the driver -- with its members declared in the order they are defined
 // across codegen_types.h, codegen_frames.h, codegen_values.h,
 // codegen_construct.h, codegen_stmts.h, codegen_calls.h, codegen_builtins.h,
-// codegen_render.h and codegen_emit.h; the per-node CgX / CgAny / CgStmt
-// overrides are codegen_nodes.h.
+// codegen_render.h, codegen_emit.h and codegen_merge.h; the per-node CgX /
+// CgAny / CgStmt overrides are codegen_nodes.h.
 #pragma once
 
 namespace goose {
@@ -64,6 +64,12 @@ namespace goose {
 // (CodeGen::GenBranch): a branch to label s where the value is `when`,
 // leaving the scopes down to `exitscope` on the way, and on through the
 // call where it is not.
+// A `fresh` lvalue is storage nothing else can read or write until the value
+// is complete there: a temporary, a variable being declared, or the result
+// out-pointer of a PtrAbi result, which callers only ever point at such
+// storage. A PtrAbi result is written straight into a fresh destination,
+// piece by piece (EmitSpecCall, GenNormalReturn); any other goes through a
+// temporary and is copied over once the call is done, as §7.3 has it.
 enum DstKind { DK_DISCARD, DK_LVALUE, DK_STACK, DK_BRANCH };
 struct Dst {
     DstKind k = DK_DISCARD;
@@ -73,6 +79,7 @@ struct Dst {
     bool pool = false;
     bool when = false;
     int exitscope = -1;
+    bool fresh = false;
 };
 
 // What a relative store knows of the reference it encodes beyond its type:
@@ -172,11 +179,102 @@ struct CodeGen {
     string exportprotos;
     bool usesthreads = false;
     bool library = false;
+    bool sharedlibrary = false;
     // Measurement only, and unsound: emit the whole `return ... from`
     // machinery but none of the post-call discriminant checks, so a program
     // that never takes a long-distance return still prints the right answer
     // and the checks' cost can be priced (--unsafe-no-rf-check).
     bool norfcheck = false;
+    // Testing only: leave out none of the copies a PtrAbi value takes
+    // (--no-copy-elision). No destination is fresh (FreshLv), and no
+    // argument is handed over (MovableArg, DiesAtCall) or lent (StableArg),
+    // so every call works on copies of its own, as the language describes
+    // it. The same program built both ways must print the same thing, which
+    // test/copy_elision.py checks on programs it generates.
+    bool noelide = false;
+
+    // -g: every line of a function's C is preceded by a #line naming
+    // the Goose statement it came from, so a debugger shows and steps the
+    // Goose source. One directive per C line, not per statement: after
+    // `#line N` the next C lines would count on as N+1, N+2. A function
+    // ends with LINE_RESET, which ResetLines turns into a #line back to
+    // the C file itself, so what follows is not charged to Goose; and
+    // ResetLines repeats a #line before any line put in after L wrote it.
+    bool linedirs = false;
+    Line srcline;                        // The statement being emitted; line 0 = none.
+    map<int, string> linefiles;          // fileidx -> its #line file literal.
+    static constexpr const char *LINE_RESET = "#line @@gs_reset";
+    // And a debug map beside the C (codegen_debugmap.h): what a debugger
+    // cannot learn from the C's own debug information, the Goose names and
+    // types of functions, locals and fields, and where each local is in
+    // scope. A local's scope ends with the innermost block around its
+    // declaration, which blockends keeps the last lines of.
+    vector<int> blockends;
+    unordered_map<const VarDef *, int> scopeends;
+    // Each function's C name and JSON object; MergeSpecs drops the copies
+    // it merges away, so every entry names a function in the C.
+    vector<pair<string, string>> mapfns;
+    map<string, string> maptypes;        // A struct's or enum's Goose name -> its JSON members.
+    unordered_map<string, string> mapcnames;   // Goose name -> C name, as NameCT makes them.
+    void MapFunction(FnSpec *sp, const string &cname);
+    void MapType(TypeExpr *t);
+    string DebugMap();
+
+    string SourcePath(int fileidx) {   // Absolute and normalized, with forward slashes.
+        string f = fileidx >= 0 && fileidx < (int)ast.sources.size()
+                       ? ast.sources[fileidx].first : string("?");
+        std::error_code ec;
+        auto abs = filesystem::absolute(filesystem::path(f), ec);
+        return ec ? f : abs.lexically_normal().generic_string();
+    }
+    string LineFile(int fileidx) {
+        auto it = linefiles.find(fileidx);
+        if (it != linefiles.end()) return it->second;
+        return linefiles.emplace(fileidx, CStr(SourcePath(fileidx))).first->second;
+    }
+    void LineDir(string &s, Line l) {
+        if (linedirs && l.line > 0) Append(s, "#line ", l.line, " ", LineFile(l.fileidx), "\n");
+    }
+    // The assembled C made exact. Inside a function every line of code
+    // gets a #line of its own, the one before it repeated where the line
+    // was put in after L wrote it (a hoisted declaration, a cached top,
+    // a function's prologue): the C after a #line counts on from it and
+    // would charge its next line to the next Goose line. Each LINE_RESET
+    // becomes a #line that gives the following lines their own numbers in
+    // `cfile` again.
+    static string ResetLines(const string &c, const string &cfile) {
+        string out, name = CStr(cfile), cur;
+        string_view mark = LINE_RESET;
+        out.reserve(c.size() + c.size() / 2);
+        size_t ln = 1;   // The line of out being written.
+        bool after = false;   // Right after a #line.
+        for (size_t pos = 0, nl; pos < c.size(); pos = nl + 1) {
+            nl = c.find('\n', pos);
+            if (nl == string::npos) nl = c.size() - 1;
+            string_view line(c.data() + pos, nl - pos);
+            if (line == mark) {
+                Append(out, "#line ", ln + 1, " ", name, "\n");
+                cur.clear();
+            } else if (line.substr(0, 6) == "#line ") {
+                out.append(line);
+                out += '\n';
+                cur = line;
+                after = true;
+                ln++;
+                continue;
+            } else {
+                if (!cur.empty() && !after && !line.empty()) {
+                    Append(out, cur, "\n");
+                    ln++;
+                }
+                out.append(line);
+                out += '\n';
+            }
+            after = false;
+            ln++;
+        }
+        return out;
+    }
 
     [[noreturn]] void Fail(Line l, const string &msg) {
         auto s = cat("codegen: ", msg);
@@ -296,6 +394,26 @@ struct CodeGen {
     // packed layout, copying, indexing and lifetime rules stay unchanged.
     static constexpr int64_t NATIVE_VALUE_LIMIT = 4096;
     bool IsLargeFixed(TypeExpr *t) { return IsFix(t) && FixedSize(t) > NATIVE_VALUE_LIMIT; }
+    // Above this size a fixed parameter is passed by pointer to the caller's
+    // copy, and a fixed result is written through an out-pointer, instead of
+    // by C value: the C compiler copies a struct passed or returned by value
+    // through memory, with a memcpy call above 256 bytes (gcc), at every call
+    // it does not inline. Like NATIVE_VALUE_LIMIT, a C backend choice only; IsLargeFixed implies it.
+    // Such a parameter is declared `__restrict`, and so is the out-pointer of
+    // such a result unless it is built at its location (NeedsResultLocation).
+    // C's restrict constrains only an object changed while the function runs:
+    // every access to it must then go through that pointer or one based on
+    // it (the same pointer passed on to a call, say). The callers' rules give
+    // that. A snapshot, a temporary that dies at the call (DiesAtCall) or a
+    // variable at its only use (MovableArg) is reached through the parameter
+    // alone: the single-use rule leaves no other name for it, nor a reference
+    // into it. A lent variable (ParamUnwritten, StableArg) is changed by
+    // nothing during the call, so several pointers to it, as in f(x, x), are
+    // allowed too. A result's out-pointer only ever points at fresh storage.
+    // The qualifier lets clang forward copies out of a parameter into what
+    // the callee writes, which it can't when the parameter might alias them.
+    static constexpr int64_t FIXED_PTR_ABI_LIMIT = 256;
+    bool PtrAbi(TypeExpr *t) { return IsFix(t) && FixedSize(t) > FIXED_PTR_ABI_LIMIT; }
     bool NeedsStack(TypeExpr *t) {
         return IsBytesT(t) || IsLargeFixed(t) ||
                (IsRoot(t) && AnyField(t, [&](TypeExpr *ft) { return NeedsStack(ft); }));
@@ -377,6 +495,7 @@ struct CodeGen {
     map<VarDef *, int> ixmangles;   // Index types' arrays, numbered for Mangle.
     // Per raw spelling, the types it was handed out for (one of each set of
     // parts, SameMangle) with the mangle each got; and every mangle handed out.
+    unordered_map<TypeExpr *, string> manglecache;
     unordered_map<string, vector<pair<TypeExpr *, string>>> mangleowners;
     unordered_set<string> mangles;
 
@@ -514,7 +633,7 @@ struct CodeGen {
         stackcalls[curspec].push_back({ callee, stknext, ln });
     }
     void BoundStacks();
-    int64_t ProgramStacks(const vector<FnSpec *> &roots);
+    int64_t ProgramStacks(const vector<FnSpec *> &roots, bool include_init = false);
     vector<FnSpec *> MainRoots();
     vector<pair<string, FnSpec *>> WorkerEntries();
     void CheckStackLimit(const string &what, int64_t stacks, Line ln);
@@ -525,7 +644,9 @@ struct CodeGen {
     };
     void StackReport(FILE *out, const StackConfig &cfg);
 
-    // Long-distance return targets (§7.9): id, per-ret TLS channels.
+    // Long-distance return targets (§7.9): id, per-ret TLS channels. The C
+    // spells an id only as what gs_rf is compared with or set to and in its
+    // channels' names, which is where MergeSpecs reads it.
     unordered_map<FnSpec *, int> fromids;
     set<FnSpec *> fromemitted;
 
@@ -575,6 +696,10 @@ struct CodeGen {
     unordered_map<const VarDef *, string> vnames;
     unordered_map<const VarDef *, string> vstk;    // Stack expr per nonfixed local.
     unordered_map<const VarDef *, pair<string, string>> vpool;  // fl base name, fl stack expr.
+    // The cursor of a `for` over a sequential array or slice, by its index
+    // binder: the current element's address, which a slice from that index
+    // starts at (GenSlice).
+    unordered_map<const VarDef *, string> cursors;
     set<const VarDef *> fvptr;           // Captured fixed vars arriving as pointers.
 
     // A named result built at its destination (§7.3): the local's elements are
@@ -606,6 +731,11 @@ struct CodeGen {
     };
     vector<string> dsttop0;              // gs_dst<i>'s top on entry, once needed.
 
+    // A whole assignment of a resizable under way (§4.4): the array's stack,
+    // the top that empties it, and its count.
+    struct Abandon {
+        string stk, base, lenlv;
+    };
     enum { SC_PLAIN, SC_FN, SC_LOOP, SC_BLOCK, SC_IB, SC_STMT };
     struct CScope {
         int kind;
@@ -616,6 +746,10 @@ struct CodeGen {
         // latest first, each before the release of the storage declared
         // before it (EmitRestores).
         vector<pair<size_t, Defer *>> defers;
+        // The whole assignments whose right-hand sides are being emitted
+        // in this scope: an exit leaving it abandons their new contents and
+        // empties those arrays (EmitAbandons) before any defer runs.
+        vector<Abandon> abandons;
         SFunction *ibsf = nullptr;            // SC_IB: which returns exit here.
         string brklbl, cntlbl;
         bool usedbrk = false, usedcnt = false;
@@ -642,6 +776,7 @@ struct CodeGen {
     // calls therefore never share an argument list (or any one expression):
     // the earlier goes to a local of its own first.
     template<typename... Ts> void L(const Ts &...args) {
+        LineDir(body, srcline);
         body.append((size_t)ind * 4, ' ');
         Append(body, args...);
         body += '\n';
@@ -671,9 +806,26 @@ struct CodeGen {
     // a native local instead: the recursion's depth is bounded by the
     // native stack already, and a data stack held across a call into the
     // cycle would cost a stack per activation (NoStackAcrossCycleCall).
+    // Nor in a coroutine's resume function, where a yield keeps no stack.
     bool LargeFixedOnStack(TypeExpr *t) {
-        return IsLargeFixed(t) && !(curspec && curspec->incycle);
+        return IsLargeFixed(t) && !(curspec && (curspec->incycle || curspec->sf->coro));
     }
+
+    // ------------------------------------------------------------------
+    // Coroutines (codegen_coro.h): the resume function being emitted has a
+    // label after each of its yields, in the order emitted, which is also
+    // the order of their tag values, and one line standing for the switch
+    // on the frame's tag, replaced once they are all known.
+    static constexpr const char *COROMARK = "@@coroentry@@";
+    string corotag;
+    vector<string> corolabels;
+    string CoroTagLv();
+    void NoStackAcrossYield(Line ln);
+    void MarkCoroEntry();
+    string CoroEntry(FnSpec *sp);
+    string GenYield(Yield *y);
+    void GenCoroFinish(Return *r);
+    void GenCoroFor(ForLoop *fl);
 
     // ------------------------------------------------------------------
     // Data-stack top caching. A bump pointer read and written through
@@ -754,6 +906,7 @@ struct CodeGen {
     set<string> capstkexprs;            // The captured resizables' `<fv>_stk` spellings.
 
     static constexpr const char *FLUSHMARK = "@@gsflush@@";
+    static constexpr const char *EXITFLUSHMARK = "@@gsexitflush@@";
     static constexpr const char *RELOADMARK = "@@gsreload@@";
     static constexpr const char *LOOPMARK = "@@gsloop@@";
     static constexpr const char *TOPMARK = "@@gstop";
@@ -771,6 +924,7 @@ struct CodeGen {
     // carries what the call can reach, so expansion can sync just those --
     // "*" means everything, which is what a function exit needs.
     void MarkFlush(const string &reach = "*")  { if (markers) L(FLUSHMARK, reach); }
+    void MarkExitFlush()                       { if (markers) L(EXITFLUSHMARK); }
     void MarkReload(const string &reach = "*") { if (markers) L(RELOADMARK, reach); }
 
     bool markers = false;                // A specialization's body: markers are expanded.
@@ -804,6 +958,23 @@ struct CodeGen {
     void EmitRestores(const CScope &s);
     void PopSc();
     void EmitExitRestores(int to);
+    void EmitAbandons(const CScope &s, int to, const string &valstk, bool prop);
+    // The stack the value of the exit being emitted was landed on, which
+    // GenExitValue sets and EmitExitRestores takes (EmitAbandons).
+    string exitvalstk;
+    // An exit passing on a long-distance return in flight (PropagateReturn).
+    bool propagating = false;
+    struct Abandoning {
+        CodeGen &cg;
+        size_t si;
+        Abandoning(CodeGen &cg, Abandon a) : cg(cg), si(cg.cscopes.size() - 1) {
+            cg.cscopes[si].abandons.push_back(std::move(a));
+        }
+        ~Abandoning() {
+            assert(si < cg.cscopes.size());
+            cg.cscopes[si].abandons.pop_back();
+        }
+    };
     void RegisterDefer(Defer *d);
     void EmitDeferBody(Defer *d);
     string AllocStk(bool forlocal);
@@ -902,6 +1073,7 @@ struct CodeGen {
     Loc BytesLoc(const string &ptr, TypeExpr *t, const Loc &from);
     void RelParts(const Loc &lv, string &faddr, string &off);
     string RelOrigin(TypeExpr *rt, const string &faddr);
+    string RelTarget(TypeExpr *rt, const string &faddr, const string &off);
     string PointeeLv(const string &p, TypeExpr *t);
     void DerefLoc(Loc &lv);
     void PinLoc(Loc &lv);
@@ -1003,6 +1175,7 @@ struct CodeGen {
     // temporary that later statements cannot change (IndexLoc).
     bool locnow = false;
     Loc GenLocNow(Node *n);
+    Loc RelSlotNow(Node *n);
     bool QuietValue(Node *n);
     bool StableDest(Node *n);
     string BytesTemp(string &stk);
@@ -1020,6 +1193,8 @@ struct CodeGen {
     // already encodes operand unification and reference decay.
 
     static bool IsCtl(Node *n);
+    static bool IsDivergeStmt(Node *n);
+    string DivergeX(Node *n);
     string LoadLoc(Loc lv, TypeExpr *et, Line ln);
     string AdaptToFixed(Loc lv, TypeExpr *et, Line ln);
     void CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const string &dst, bool overlap);
@@ -1043,14 +1218,36 @@ struct CodeGen {
     string GenX(Node *n) {
         if (!substs.empty())
             if (auto s = substs.find(n); s != substs.end()) return s->second;
-        auto it = fillvalues.find(n);
-        return it == fillvalues.end() ? n->CgX(*this) : LoadLoc(it->second, it->second.t, n->line);
+        if (auto it = fillvalues.find(n); it != fillvalues.end())
+            return LoadLoc(it->second, it->second.t, n->line);
+        auto x = n->CgX(*this);
+        return Spills(n) && !IsCName(x) ? Snapshot(n->exprtype, x) : x;
     }
+    // C compilers bound how deep an expression nests: clang to 256 brackets
+    // (-fbracket-depth), the blocks around it included, and MSVC and TinyCC
+    // by their parsers' stacks. So a scalar value whose expression nests
+    // SPILLDEPTH levels deep or more is read into a temp, which leaves each
+    // C expression a few brackets per level of SPILLDEPTH. HasStmts counts
+    // such a node as having statements, which keeps operands before it in
+    // order.
+    static constexpr int SPILLDEPTH = 32;
+    static bool NestsDeep(Node *n, int levels = SPILLDEPTH);
+    bool Spills(Node *n);
     void GenAny(Node *n, Dst d) {
         if (fillvalues.count(n)) LeafAny(n, d);
         else n->CgAny(*this, d);
     }
     void GenStmt2(Node *n) { n->CgStmt(*this); }
+    // GenAny for a value that stands in a statement's place -- a block's
+    // tail, a function's, a match arm's -- under the value's own line, as
+    // GenStmt puts a statement under its line (-g): a function whose body
+    // is a match would charge every arm to the `fn` line.
+    void GenAt(Node *n, Dst d) {
+        auto outer = srcline;
+        if (linedirs && n->line.line > 0) srcline = n->line;
+        GenAny(n, d);
+        srcline = outer;
+    }
 
     string CtlValX(Node *n);
     void LeafAny(Node *n, const Dst &d);
@@ -1079,6 +1276,7 @@ struct CodeGen {
     string GenOperandVal(Node *n, bool later);
     static bool IsCName(const string &x);
     bool HasStmts(Node *n);
+    static bool EmitsStmts(Node *n);
     string GenEquality(TypeExpr *lt, const string &l, const string &r);
     string GenSliceEq(TypeExpr *st, const string &l, const string &r);
     string GenRangeEq(TypeExpr *elem, const string &ae, const string &an, const string &be,
@@ -1160,13 +1358,15 @@ struct CodeGen {
     bool NeedsResultLocation(TypeExpr *t) { return IsFix(t) && t->kind != TY_REF && HasRelRef(t); }
     bool HasSelfRelRef(TypeExpr *t);
     void NoSelfRelCopy(Node *val);
+    void EmitLinearEmpty(const string &lv, TypeExpr *t);
+    string LinearPlace(Node *n, TypeExpr *t);
     bool HasUninitSlots(TypeExpr *t);
 
-    // Byte span of the largest fixed value that can be a relative
-    // reference's root array (§3.9). Roots are variables, so this is the
-    // widest offset a store into a root that is *not* on a data stack can
-    // produce; stack roots are bounded by GS_STACK_RESERVE instead. Both
-    // bounds decide whether EmitRelStoreAt emits its range check.
+    // A frame object's tail can hold a link to its separately allocated
+    // header (§C.2). Such programs need integer address arithmetic and
+    // have no size bound for self-relative stores (relrootmax = INT64_MAX).
+    bool splitrelroot = false;
+    // Otherwise the largest fixed root and GS_STACK_RESERVE bound the span.
     int64_t relrootmax = 0;
 
     void ComputeRelRootMax();
@@ -1187,6 +1387,7 @@ struct CodeGen {
     void ConstructCall(Call *c, TypeExpr *et, const string &stk, TypeExpr *want,
                        const string &lenlv);
     TypeExpr *AdtFrom(Node *n);
+    bool NeverReturns(Call *c);
     void GenAdtAdapted(TypeExpr *from, TypeExpr *to, const Dst &d, Line ln,
                        const function<void(const Dst &)> &gen);
     Dst VariantBehindTag(TypeExpr *from, TypeExpr *to, const Dst &d);
@@ -1315,7 +1516,7 @@ struct CodeGen {
     string AtLeastLeft(TypeExpr *ct, const string &hi, const string &ctr, int k, bool fromzero);
     void GenBodyCopy(Block *bodyb, int si, size_t first = 0);
     void GenBlocked(ForLoop *f, int k, const string &more, const string &step,
-                    const function<void()> &bind, const string &cond);
+                    const function<void()> &bind, const string &cond, bool tail);
 
     // ------------------------------------------------------------------
     // Exits delivering a value: where the receiver expects it (§7.3, §7.9).
@@ -1359,6 +1560,7 @@ struct CodeGen {
     void GenFromReturn(Return *r);
 
     void EnsureFromChannels(FnSpec *t);
+    string FromChannels(FnSpec *t, const string &tid);
 
     // ------------------------------------------------------------------
     // Calls. Returns one entry per return value: a C expression for fixed
@@ -1375,8 +1577,51 @@ struct CodeGen {
     vector<string> EmitExternCall(Call *c, FnSpec *sp);
     string ExternProto(FnSpec *sp);
     vector<Node *> CallArgNodes(Call *c, size_t nparams);
-    void EmitArg(FnSpec *sp, size_t i, Node *node, vector<string> &args, bool later);
+    // Returns whether it lent the callee a variable of the caller's
+    // (StableArg), which the call's results must not be written into while
+    // the callee may still read it.
+    bool EmitArg(FnSpec *sp, const vector<Node *> &an, size_t i, vector<string> &args,
+                 bool later);
+    // The Idents that are the only one naming their variable in a spec,
+    // outside any loop the variable is not declared in and outside deferred
+    // bodies and nested functions (SingleUses): nothing reads the variable
+    // after them. Made on first asking.
+    map<FnSpec *, set<const Ident *>> singleuses;
+    const set<const Ident *> &SingleUses(FnSpec *sp);
+    // A callee building a result at its location (NeedsResultLocation).
+    bool BuildsAtLocation(FnSpec *sp);
+    bool MovableArg(FnSpec *sp, Node *n, TypeExpr *pt);
+    // A PtrAbi argument whose value is a call result in a temporary of its
+    // own, which dies at the call: the callee can have it without a copy.
+    bool DiesAtCall(Node *n, TypeExpr *pt);
+    // A PtrAbi parameter its function never writes (ParamUnwritten), and a
+    // variable of the caller's whose storage nothing but the caller can
+    // write (StableArg): such an argument is passed as a pointer to the
+    // variable itself, with no copy.
+    map<FnSpec *, vector<bool>> unwrittenparams;
+    map<FnSpec *, set<const VarDef *>> writablealiased;
+    const set<const VarDef *> &WritableAliased(FnSpec *sp);
+    bool ParamUnwritten(FnSpec *sp, size_t i);
+    bool StableArg(Node *n, TypeExpr *pt);
+    // A spec's read-only by-pointer parameters that it hands, at their only
+    // use, to a parameter that changes them (ConsumedParam); made once per
+    // spec, as its callers and its own body must agree on them.
+    map<FnSpec *, set<const VarDef *>> consumedparams;
+    bool ConsumedParam(FnSpec *sp, const VarDef *v);
+    // An inlined body's named result of PtrAbi type, bound at the block's
+    // fresh destination for the block's extent (OpenIbFixed): its
+    // declaration and every return that hands it back share that storage.
+    map<const VarDef *, string> ibfixed;
+    const VarDef *OpenIbFixed(InlineBlock *ib, const Dst &d);
+    Dst FreshLv(const string &s, TypeExpr *t) const {
+        Dst d { DK_LVALUE, s, t };
+        d.fresh = !noelide;
+        return d;
+    }
     void EmitFvArg(const VarDef *fv, vector<string> &args);
+    static string JoinArgs(const vector<string> &args);
+    void EmitSpecInvoke(FnSpec *sp, const string &callee, vector<string> &args,
+                        const vector<Node *> &an, Line ln, string &retout, bool declret);
     vector<string> EmitSpecCall(Call *c, FnSpec *sp, Dst d0, vector<Dst> *alldst);
     bool NeedsReprefix(const Dst &d, TypeExpr *rt);
     void EmitReprefix(FnSpec *sp, const Dst &dd, const string &base, const string &cnt);
@@ -1487,7 +1732,7 @@ struct CodeGen {
     // ------------------------------------------------------------------
     // Function bodies.
 
-    void DetectNrvo(FnSpec *sp);
+    void DetectNrvo(FnSpec *sp, bool er);
     // What a specialization's C declaration says besides its signature.
     static const char *FnAttrs(FnSpec *sp) {
         return sp->outofline ? "GS_NOINLINE " : sp->cinline ? "GS_INLINE " : "";
@@ -1503,7 +1748,7 @@ struct CodeGen {
     // version for; runtime.h names them (GS_SIMD_TARGET1, ...).
     static constexpr int SIMD_LEVELS = 2;
     void EmitSimdVersions(FnSpec *sp, const string &name, const string &params,
-                          const string &fnbody);
+                          const string &fnbody, vector<string> &names);
 
     // ------------------------------------------------------------------
     // Globals (§11.1): C globals plus dedicated data stacks for nonfixed
@@ -1537,22 +1782,57 @@ struct CodeGen {
     void EmitMain();
 
     // ------------------------------------------------------------------
+    // Identical functions (codegen_merge.h). Specializations that differ
+    // only in their key often have the same C, but for the names of the
+    // functions they call and the numbers of their long-distance returns:
+    // MergeSpecs keeps one function of each such group.
+
+    // A function EmitSpec wrote: where it lies in `code`, and the names it
+    // defines there (its own, then a simd function's versions).
+    struct SpecText {
+        FnSpec *sp;
+        bool er;
+        size_t begin, end;
+        vector<string> names;
+    };
+    vector<SpecText> spectexts;
+    void MergeSpecs();
+
+    // ------------------------------------------------------------------
     // Driver.
 
     // The program's C, in two parts: between them the driver splices the
     // runtime's extern support (runtime_ext.h), which is written against
     // the types in the first.
     string head;     // Types and data.
-    string result;   // Includes, prototypes and code.
+    string result;   // Extern prototypes, prototypes and code.
     string ExportHeader();
 
-    // Extern-support C and user headers are inputs to this emission, not
-    // process state that the driver must install before constructing us.
-    // A function the extern support declares gets no prototype here.
-    CodeGen(Ast &_ast, string_view runtime_ext_text, const vector<string> &headers,
-            bool _norfcheck = false, bool _library = false, int64_t _maxstacks = 0,
+    // Formats the #include directives emitted between runtime_ext.h and
+    // extern prototypes. Kept outside the constructor so a run with both -o
+    // and --jit can write paths relative to the .c file while feeding the
+    // unrewritten paths to TinyCC's in-memory compile.
+    static string IncludeSection(const vector<string> &headers) {
+        string out = "\n/* ---- includes ---- */\n";
+        for (auto inc : headers) {
+            // Forward slashes even for a Windows path: a backslash inside a
+            // header name is undefined, and every C compiler on Windows takes
+            // the slash form.
+            for (auto &c : inc) if (c == '\\') c = '/';
+            Append(out, "#include \"", inc, "\"\n");
+        }
+        return out;
+    }
+
+    // Extern-support C is an input to this emission, not process state that
+    // the driver must install before constructing us. A function the extern
+    // support declares gets no prototype here.
+    CodeGen(Ast &_ast, string_view runtime_ext_text,
+            bool _norfcheck = false, bool _library = false, bool _sharedlibrary = false,
+            int64_t _maxstacks = 0, bool _noelide = false, bool _linedirs = false,
             bool _growthchecks = false)
-        : ast(_ast), library(_library), norfcheck(_norfcheck), maxstacks(_maxstacks) {
+        : ast(_ast), library(_library), sharedlibrary(_sharedlibrary),
+          norfcheck(_norfcheck), noelide(_noelide), linedirs(_linedirs), maxstacks(_maxstacks) {
         growthchecks = _growthchecks;
         for (auto t : ast.alltypes)
             if (t->kind == TY_REF && t->ref->pool) poolglobals.insert(t->ref->pool);
@@ -1581,6 +1861,7 @@ struct CodeGen {
         EmitProgramInit();
         EmitExports();
         if (!library) EmitMain();
+        MergeSpecs();
         if (usesthreads) predefs = "#define GS_NEED_THREADS 1\n";
         // The instance block: with workers each thread reaches its own
         // through gs_gl; without them there is only main's.
@@ -1629,27 +1910,20 @@ struct CodeGen {
             size_t n = 0;
             for (auto sp : usedexterns) {
                 if (sp->sf->dylib.empty()) continue;
-                assert(++n <= dlbinds && "an extern bound after gs_program_init was emitted");
+                ++n;
+                assert(n <= dlbinds && "an extern bound after gs_program_init was emitted");
                 auto d = DlSpelling(sp);
                 auto lib = std::find_if(dllibs.begin(), dllibs.end(),
                                         [&](auto &l) { return SameDylib(l, d); }) - dllibs.begin();
                 Append(externs, "    { ", lib, ", ", CStr(sp->sf->cname), ", (void **)&",
                        DlSlot(sp), " },\n");
             }
+            (void)n;
             externs += "};\n";
-        }
-        string includes;
-        for (auto inc : headers) {
-            // Forward slashes even for a Windows path: a backslash inside a
-            // header name is undefined, and every C compiler on Windows takes
-            // the slash form.
-            for (auto &c : inc) if (c == '\\') c = '/';
-            Append(includes, "#include \"", inc, "\"\n");
         }
         Append(head, "\n/* ---- types ---- */\n#pragma pack(push, 1)\n", tdecls, pdata,
                "#pragma pack(pop)\n\n/* ---- data ---- */\n", data);
-        Append(result, "\n/* ---- includes ---- */\n", includes,
-               "\n/* ---- extern prototypes ---- */\n", externs,
+        Append(result, "\n/* ---- extern prototypes ---- */\n", externs,
                "\n/* ---- prototypes ---- */\n", protos, "\n/* ---- code ---- */\n", code);
     }
 };
