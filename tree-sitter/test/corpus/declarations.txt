@@ -3,6 +3,7 @@ Namespace and imports
 ========================================
 
 namespace geo;
+namespace im = image;
 import std;
 import .util.strings;
 import json from "github.com/x/json";
@@ -11,6 +12,9 @@ import json from "github.com/x/json";
 
 (source_file
   (namespace_declaration
+    (identifier))
+  (namespace_alias
+    (identifier)
     (identifier))
   (import_declaration
     (import_path
@@ -24,6 +28,58 @@ import json from "github.com/x/json";
       (identifier))
     (string_literal
       (string_content))))
+
+========================================
+Root struct
+========================================
+
+root struct Pool<T> { items: T[>..], root: i64 }
+struct Node { next: Node&<u32 in pool.items>?, id: u32 in pool.items }
+fn root() -> i64 { 0 }
+
+---
+
+(source_file
+  (struct_declaration
+    (identifier)
+    (type_parameters
+      (type_parameter
+        (identifier)))
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (array_type
+          (named_type
+            (identifier))))
+      (field_declaration
+        (identifier)
+        (primitive_type))))
+  (struct_declaration
+    (identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (optional_type
+          (reference_type
+            (named_type
+              (identifier))
+            (primitive_type)
+            (storage_name
+              (identifier)
+              (identifier)))))
+      (field_declaration
+        (identifier)
+        (index_type
+          (primitive_type)
+          (storage_name
+            (identifier)
+            (identifier))))))
+  (function_declaration
+    (identifier)
+    (parameters)
+    (primitive_type)
+    (block
+      (int_literal))))
 
 ========================================
 Generic struct with relative references and padding
@@ -60,7 +116,8 @@ struct Node<T: Ord> {
                 (named_type
                   (identifier))))
             (primitive_type)
-            (identifier))))
+            (storage_name
+              (identifier)))))
       (pad_declaration
         (int_literal)))))
 
@@ -150,6 +207,30 @@ checkfree export "c_name" inline recursive fn geo::f(var a: i64, b = 0) -> i64, 
     (primitive_type)))
 
 ========================================
+Deprecated function
+========================================
+
+deprecated "use copy_from" fn copy_into(dst: i64[:], src: i64[:]);
+
+---
+
+(source_file
+  (function_declaration
+    (function_modifier
+      (string_literal
+        (string_content)))
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (slice_type
+          (primitive_type)))
+      (parameter
+        (identifier)
+        (slice_type
+          (primitive_type))))))
+
+========================================
 Extern symbol after the signature
 ========================================
 
@@ -219,3 +300,68 @@ thread_fn worker(n: const u8[:]?) { }
             (slice_type
               (primitive_type))))))
     (block)))
+
+========================================
+Coroutine
+========================================
+
+coro fn serve<T>(c: T&, var n: i64 = 2) -> i64 yield Wait resume Event {
+    let e = yield c.wait as (Ready, Hangup);
+    let d = yield as Data;
+    n += (yield) + 1;
+    yield;
+    return d.n;
+}
+
+---
+
+(source_file
+  (function_declaration
+    (function_modifier)
+    (identifier)
+    (type_parameters
+      (type_parameter
+        (identifier)))
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (named_type
+            (identifier))))
+      (parameter
+        (identifier)
+        (primitive_type)
+        (int_literal)))
+    (primitive_type)
+    (named_type
+      (identifier))
+    (named_type
+      (identifier))
+    (block
+      (variable_declaration
+        (identifier)
+        (yield_expression
+          (cast_expression
+            (field_expression
+              (identifier)
+              (identifier))
+            (yield_answers
+              (identifier)
+              (identifier)))))
+      (variable_declaration
+        (identifier)
+        (yield_expression
+          (identifier)))
+      (assignment_statement
+        (identifier)
+        (binary_expression
+          (parenthesized_expression
+            (yield_expression))
+          (int_literal)))
+      (expression_statement
+        (yield_expression))
+      (expression_statement
+        (return_expression
+          (field_expression
+            (identifier)
+            (identifier)))))))

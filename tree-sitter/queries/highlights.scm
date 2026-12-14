@@ -1,5 +1,5 @@
-; Goose highlighting, nvim-style capture names. Later patterns win where two
-; cover the same bytes, so the broad rules come first.
+; Goose highlighting. Later patterns win where two cover the same bytes,
+; so the broad rules come first.
 
 (identifier) @variable
 
@@ -13,13 +13,18 @@
 (field_declaration name: (identifier) @property)
 (field_expression field: (identifier) @property)
 (field_initializer name: (identifier) @property)
+(storage_name field: (identifier) @property)
 
 (namespace_declaration name: (identifier) @module)
+(namespace_alias name: (identifier) @module)
+(namespace_alias target: (identifier) @module)
 (import_path (identifier) @module)
 (scoped_identifier namespace: (identifier) @module)
 
 (function_declaration name: (identifier) @function)
 (function_declaration name: (scoped_identifier name: (identifier) @function))
+(extern_member name: (identifier) @function)
+(extern_member name: (scoped_identifier name: (identifier) @function))
 (call_expression function: (identifier) @function.call)
 (call_expression function: (scoped_identifier name: (identifier) @function.call))
 ; A call through a dot is a method call or a call of a free function by UFCS.
@@ -38,11 +43,14 @@
 (named_type name: (scoped_identifier name: (identifier) @type))
 (struct_literal name: (identifier) @type)
 (struct_literal name: (scoped_identifier name: (identifier) @type))
+(variant_constant name: (identifier) @type)
+(variant_constant name: (scoped_identifier name: (identifier) @type))
 (primitive_type) @type.builtin
 
 (enum_variant name: (identifier) @constant)
 (variant_type variant: (identifier) @constant)
 (struct_literal variant: (identifier) @constant)
+(variant_constant variant: (identifier) @constant)
 (variant_pattern variant: (identifier) @constant)
 (pattern_list (identifier) @constant)
 (range_pattern (identifier) @constant)
@@ -58,6 +66,13 @@
 (self) @variable.builtin
 
 (function_modifier) @keyword.modifier
+"root" @keyword.modifier
+(extern_block "extern" @keyword.modifier)
+
+; The queries of a const if condition, keywords there only.
+(const_query name: (identifier) @keyword)
+; `assert` after `const`: elsewhere it is the builtin's name.
+(const_assert_statement "assert" @keyword)
 
 [
   "fn"
@@ -68,6 +83,7 @@
   "let"
   "var"
   "const"
+  "linear"
   "pad"
   "reusable"
   "namespace"
@@ -88,6 +104,12 @@
 ] @keyword.import
 
 "return" @keyword.return
+
+; A coroutine's header clauses, and its suspension.
+[
+  "yield"
+  "resume"
+] @keyword.coroutine
 
 [
   "if"

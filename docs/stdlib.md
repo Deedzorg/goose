@@ -9,6 +9,8 @@
 - [slot_pool](#slot_pool)
 - [slice_pool](#slice_pool)
 - [vec](#vec)
+- [mat](#mat)
+- [quat](#quat)
 - [math](#math)
 - [os](#os)
 - [ffi](#ffi)
@@ -24,8 +26,8 @@
 
 </details>
 
-The standard library has eighteen modules under `stdlib/`: `std`,
-`dictionary`, `slot_pool`, `slice_pool`, `vec`, `math`, `os`, `ffi`, `binary`,
+The standard library has twenty modules under `stdlib/`: `std`,
+`dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `ffi`, `binary`,
 `base64`, `csv`, `json`, `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
@@ -45,19 +47,19 @@ through `extern fn` (spec §7.10):
 * the physics layer behind `physics`, which is in the
   [goose_physics](https://github.com/aardappel/goose_physics) package.
 
-Both packages are repositories of their own. The design and its rationale
-are described in `design/stdlib_design.md` and in the packages' own
+Both packages live in separate repositories. The design and rationale are
+described in `design/stdlib_design.md` and in each package's documentation:
 [docs/gfx.md](https://github.com/aardappel/goose_gfx/blob/main/docs/gfx.md),
 [docs/ui.md](https://github.com/aardappel/goose_gfx/blob/main/docs/ui.md), [docs/audio.md](https://github.com/aardappel/goose_gfx/blob/main/docs/audio.md) and
 [docs/physics.md](https://github.com/aardappel/goose_physics/blob/main/docs/physics.md).
-This document is the reference.
+This document is the API reference.
 
 For **text rendering, fonts and game HUDs**, start with
 [`ui`](#text-rendering-and-game-huds), which renders over `gfx`. For external
 binary file formats, use [`binary`](#binary); `from_bytes` reads Goose's own
-serialization format. Text formats have modules of their own:
-[`json`](#json), [`csv`](#csv) and [`base64`](#base64), and
-[`regex`](#regex) searches text with regular expressions.
+serialization format. Text formats are handled by [`json`](#json),
+[`csv`](#csv), and [`base64`](#base64), and [`regex`](#regex) searches text
+with regular expressions.
 
 The library uses these conventions:
 
@@ -87,15 +89,15 @@ The library uses these conventions:
   `heap_push`) cannot take one that contains self-relative references, because
   those values cannot be copied (spec §3.9). Construct them in place.
 * The functions that move elements around (`swap_at`, `reverse`, `shuffle`,
-  `sort`, `stable_sort`, `fill`, `copy_into`, `insert_at`, `remove_at`,
+  `sort`, `stable_sort`, `fill`, `copy_from`, `insert_at`, `remove_at`,
   `swap_remove`, `retain`, `dedup`, the heap functions) move the elements
   themselves, including references: `reverse(refs)` reorders an array of
   references and leaves what they point to unchanged, and an array of
   references to values that cannot be copied (spec §3.9) can be sorted too.
   They store whole elements with `.=`, as generic code may (spec §3.8). An
   array of relative references (self-relative or `in pool`) is reordered
-  the same way. A `T` local or parameter holds the plain reference, and
-  each element the reference is stored back into encodes it again. For a
+  the same way. A `T` local or parameter holds a regular reference, and each element the
+reference is stored back into re-encodes it. For a
   self-relative link, this requires the link to point within that
   element's root (spec §3.9), which a link moved within its own array does.
   `swap(a, b)` exchanges the values `a` and `b` refer to. `remove_at`,
@@ -105,7 +107,7 @@ The library uses these conventions:
   `T` the reference type. `stable_sort` sorts an array of `in pool` links,
   but its temporary array cannot hold copies of self-relative links (spec
   §3.9).
-* The `std`, `dictionary`, `slot_pool`, `slice_pool`, `vec`, `math`, and `os` names are global;
+* The `std`, `dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
   `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
   `physics`, `ui` and `exception` use their own namespaces, and so do the
   helpers `std` and `json` read and write float text with, in `float_text`,
@@ -129,16 +131,57 @@ fn rem<T>(a: T, b: T) -> T         // integers; pairs with `/`
 fn div_euclid<T>(a: T, b: T) -> T  // integers; pairs with `%`
 fn sign<T>(x: T) -> T               // -1, 0, 1 at x's type; f32/f64 overloads
 fn lerp(a: f64, b: f64, t: f64) -> f64      // and f32
-fn next_pow2(x: i64) -> i64         // smallest power of two >= max(x, 1)
+fn next_pow2(x: i64) -> i64         // smallest power of two >= max(x, 1); aborts past 2^62
 fn popcount(x: u64) -> i64
 fn clz(x: u64) -> i64               // 64 for 0
 fn ctz(x: u64) -> i64               // 64 for 0
+fn mul_hi(a: u64, b: u64) -> u64    // the high 64 bits of a * b
+fn mul_wide(a: u64, b: u64) -> u64, u64   // a * b as high, low
+fn add_carry(a: u64, b: u64, c: u64) -> u64, u64    // a + b + c and its carry; c != 0 is 1
+fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64   // a - b - c and its borrow; c != 0 is 1
+fn rotl<N>(x: u32, n: N) -> u32     // and u64; rotr rotates right
+fn byte_swap(x: u32) -> u32         // and u16, u64
+fn is_pow2<T>(x: T) -> bool         // integers; false for x <= 0
+fn ilog2<T>(x: T) -> i64            // floor(log2(x)); -1 for x <= 0
+fn isqrt<T>(x: T) -> T              // floor(sqrt(x)); aborts for x < 0
+fn gcd<T>(a: T, b: T) -> T          // never negative; gcd(0, 0) == 0
+fn lcm<T>(a: T, b: T) -> T          // never negative; 0 if either is 0
 fn swap<T>(a: T&, b: T&)            // swap(x, y)
 ```
 
+None of these keeps a bounds check, so a `checkfree` function (spec §7.14)
+can call them.
+
 `popcount`, `clz` and `ctz` are implemented in the runtime. Each is a single
 instruction where the C compiler has one (MSVC's `popcount` needs
-`/arch:AVX` or higher for that), and a loop under TinyCC.
+`/arch:AVX` or higher for that), and a loop under TinyCC. So is `mul_hi`,
+through a 128-bit type or MSVC's `__umulh` (four 32-bit products under
+TinyCC); `mul_wide` gives both halves (one 128-bit product under clang
+and GCC 14 on), which is what multi-precision arithmetic on 64-bit limbs
+needs, with `add_carry` and `sub_borrow` for its carry chains: the sum and
+its carry come from one runtime call, `__builtin_addcll`/`__builtin_subcll`
+under clang and GCC 14 on or MSVC's `_addcarry_u64`/`_subborrow_u64` where
+there is one (unsigned comparisons elsewhere), so the C compiler chains
+them through the flags (`adc`, `sbb`; `adcs`, `sbcs`) rather than a branch.
+Any nonzero carry in counts as 1, the same under every C compiler. `rotl`,
+`rotr` and `byte_swap` are the runtime's as well, and one instruction each
+under GCC, clang and MSVC; the rest are Goose.
+
+`rotl` and `rotr` take a count of any integer type modulo the width, so
+every count is defined and a negative one rotates the other way:
+`rotl(x, -1) == rotr(x, 1)` and `rotl(x, 32) == x` for a `u32`. A
+narrower value widens to both overloads equally, so it names the width to
+rotate at, as `rotl(b as u32, 4)`; `byte_swap` likewise takes a `u16`,
+`u32` or `u64` by its exact type. `ilog2` returns -1 where there is no
+logarithm, as a search returns -1 where there is no position, so
+`ilog2(x) + 1` is the number of bits a positive `x` needs.
+
+`gcd` and `lcm` take any integer type and work on the magnitudes:
+`gcd(-12, 18) == 6` and `lcm(-4, 6) == 12`. Where the result does not fit
+in the type, as `gcd(i64.min, 0)` (2^63) or `lcm` of the `u8`s 16 and 17,
+they fail an `assert`, unsigned types included; a wrapped value is no
+divisor or multiple. `isqrt` is exact at every `u64`, without going
+through a float.
 
 `rem` is the remainder of truncating division: `rem(-7, 3) == -1`, paired
 with `-7 / 3 == -2`. `div_euclid` is the quotient paired with Euclidean `%`:
@@ -149,12 +192,15 @@ coordinate's tile and offset are `div_euclid(x, width)` and `x % width`.
 Both functions return the operands' integer type and abort on a zero
 divisor. `rem(MIN, -1)` is zero, including at `i64`; `div_euclid` follows
 `/`'s overflow rules (always abort at `i64.min, -1`; at narrower signed
-widths, debug abort and release wrap). Unsigned `rem` and `div_euclid` are
-ordinary `%` and `/`. Neither function takes floats; float `%` is already
-the truncating remainder (`fmod`). The identities
-`b * (a / b) + rem(a, b) == a` and
+widths, debug abort and release wrap). Unsigned `rem` and `div_euclid` behave like standard `%` and `/`. Neither
+function takes floats; float `%` is already the truncating remainder (`fmod`).
+The identities `b * (a / b) + rem(a, b) == a` and
 `b * div_euclid(a, b) + a % b == a` hold mathematically when the quotient
 is representable, but evaluating their intermediate products can overflow.
+
+`lerp` computes `a + (b - a) * t`, matching HLSL and most graphics libraries.
+When `b - a` overflows although `a` and `b` are finite, the result is not
+finite.
 
 ### Hashing
 
@@ -165,7 +211,9 @@ fn hash(s: u8[:]) -> u64            // 8 bytes per multiply; any u8 array coerce
 fn hash_combine(seed: u64, h: u64) -> u64
 ```
 
-These hashes mix all of their input into the low 32 bits. `dictionary`
+These hashes mix all of their input into the low 32 bits. The scalar
+overloads and `hash_combine` keep no bounds check, so a `checkfree`
+function (spec §7.14) can call them. `dictionary`
 masks those bits to find the home slot and keeps them as the slot's tag.
 A float hashes as its bits, `-0.0` as `0.0`, and an `f32` as the `f64` of
 its value.
@@ -185,33 +233,53 @@ fn hash(k: key) -> u64 { hash_combine(hash(k.a), hash(k.b)) }
 struct rng { s: u64 }                    // splitmix64; the seed is the state
 fn rand_u64(r: rng&) -> u64
 fn rand_int(r: rng&, n: i64) -> i64      // uniform in [0, n), without modulo bias; asserts n > 0
-fn rand_flt(r: rng&) -> f64              // uniform in [0, 1)
+fn rand_range(r: rng&, size: i64) -> i64            // uniform in [0, size); asserts size > 0
+fn rand_range(r: rng&, lo: i64, size: i64) -> i64   // uniform in [lo, lo + size); asserts size > 0
+fn rand_flt(r: rng&) -> f64              // uniform in [0, 1), 53 bits
+fn rand_f32(r: rng&) -> f32              // uniform in [0, 1), 24 bits
+fn rand_gaussian(r: rng&) -> f64         // standard normal distribution: mean 0, variance 1
 fn shuffle<T>(xs: T[:], r: rng&)         // Fisher-Yates
 ```
 
 ```goose
-var r = rng { os.random_seed() };   // or any fixed seed
-let d = r.rand_int(6);
+var r = rng { random_seed() };     // or any fixed seed
+let d = r.rand_range(6);            // 0 to 5
+let roll = r.rand_range(1, 6);      // a die: 1 to 6
+let height = 170.0 + 7.5 * r.rand_gaussian();
 ```
+
+`rand_range` takes a count rather than an end, as a slice's length does, so
+`rand_range(r, lo, size)` has exactly `size` results. The last possible
+result, `lo + (size - 1)`, must fit in `i64`. For an invalid range, a draw
+whose addition overflows aborts in a debug build and can wrap otherwise.
+Without `lo` it starts at 0, the same as `rand_int`. `rand_flt`
+and `rand_f32` take the top 53 or 24 bits of a draw, so every result is a
+multiple of 2^-53 or 2^-24 and each is equally likely. `rand_gaussian` draws
+from the normal (Gaussian) distribution by Marsaglia's polar method. It
+draws pairs from `rand_flt` until one falls inside the unit circle, which
+takes about 1.27 tries on average. The method yields two draws, but `rng`
+keeps only its seed, so the second one is dropped. The draws from a seed are
+the same on every run, and on every platform whose libm `log` gives the same
+results.
 
 ### Arrays: reading and searching
 
 ```goose
-fn each_rev<T, F>(xs: T[:])                    // F(x), last to first
-fn each_chunk<T, F>(xs: T[:], n: i64)          // F(chunk: T[:], i); the last chunk may be short
+fn each_rev<T, F>(xs: const T[:])              // F(x), last to first
+fn each_chunk<T, F>(xs: T[:], n: i64)          // F(chunk: T[:], i); asserts n > 0; last chunk may be short
 fn find<T, F>(xs: T[:]) -> T?                  // first x with F(x), as a reference
-fn find_index<T, F>(xs: T[:]) -> i64
-fn position<T>(xs: T[:], v: T) -> i64          // first i with xs[i] == v
-fn contains<T>(xs: T[:], v: T) -> bool
-fn any<T, F>(xs: T[:]) -> bool                 fn all<T, F>(xs: T[:]) -> bool
-fn count<T, F>(xs: T[:]) -> i64                // number of x with F(x)
-fn min<T>(xs: T[:]) -> T                       // asserts xs.len > 0; min(xs) { a, b => ... } too
-fn max<T>(xs: T[:]) -> T
-fn min_by<T, F>(xs: T[:]) -> i64               // index of the smallest F(x); -1 if empty
-fn max_by<T, F>(xs: T[:]) -> i64
+fn find_index<T, F>(xs: const T[:]) -> i64
+fn position<T>(xs: const T[:], v: T) -> i64    // first i with xs[i] == v
+fn contains<T>(xs: const T[:], v: T) -> bool
+fn any<T, F>(xs: const T[:]) -> bool           fn all<T, F>(xs: const T[:]) -> bool
+fn count<T, F>(xs: const T[:]) -> i64          // number of x with F(x)
+fn min<T>(xs: const T[:]) -> T                 // asserts xs.len > 0; min(xs) { a, b => ... } too
+fn max<T>(xs: const T[:]) -> T
+fn min_by<T, F>(xs: const T[:]) -> i64         // index of the smallest F(x); -1 if empty
+fn max_by<T, F>(xs: const T[:]) -> i64
 fn last<T>(xs: T[:]) -> T&                     // asserts xs.len > 0
-fn lower_bound<T, F>(xs: T[:]) -> i64          // first i with !F(xs[i]); F true on a prefix
-fn binary_search<T>(xs: T[:], v: T) -> i64, bool   // sorted by <: position (or insertion point), found
+fn lower_bound<T, F>(xs: const T[:]) -> i64    // first i with !F(xs[i]); F true on a prefix
+fn binary_search<T>(xs: T[:], v: T) -> i64, bool   // sorted by < (or { a, b => ... }): position, found
 fn find<T>(xs: T[:], sub: T[:]) -> i64         // first occurrence of a subsequence, -1 if none
 fn rfind<T>(xs: T[:], sub: T[:]) -> i64
 fn starts_with<T>(xs: T[:], p: T[:]) -> bool   fn ends_with<T>(xs: T[:], p: T[:]) -> bool
@@ -222,6 +290,9 @@ they are the string functions too: `find(line, "://")`. `find` and `rfind`
 compare a whole subsequence only where its first element matches.
 (The function is named `position` rather than `index_of` because
 `index_of` is the builtin that turns an element reference into its index.)
+`min(xs)`, `max(xs)`, `min_by` and `max_by` keep no bounds check, so a
+`checkfree` function (spec §7.14) can call them, the comparator forms with
+a comparator that keeps none either.
 
 ```goose
 let big = xs.find() { it > 100 };
@@ -246,9 +317,14 @@ fn find_pair(s: u8[:], a: const ByteSet&, d: i64, b: const ByteSet&) -> i64
 These functions scan in the runtime. On x86-64 they test 16 bytes at a time
 with SSE2, which every such CPU has. A set that is not at most three bytes,
 one range, or the complement of either is looked up in nibble tables, which
-needs SSSE3; the runtime checks for it when the program starts. Elsewhere,
-and in a JIT run, they test one byte at a time, and a set of a single byte
-is searched with the C library's `memchr`. `byte_set` works out how to test
+needs SSSE3; the runtime checks for it when the program starts. On a CPU
+with AVX2, which the runtime also checks for, a search over 32 positions or
+more tests 32 bytes at a time, for every kind of set. On AArch64
+(little-endian, built with clang or gcc) they use NEON, which every such CPU
+has, for every kind of set, and `find_any` tests 64 bytes at a time where
+the search is that long. Elsewhere, and in a JIT run, they test one byte at
+a time, and a set of a single byte is searched with the C library's
+`memchr`. `byte_set` works out how to test
 a set by going over all 256 bytes, so make the set once, in a variable,
 outside the loop that searches. `members` is the set, and the other fields
 are used by the search. `find_pair` is the test for a prefilter that knows
@@ -270,10 +346,10 @@ loop {
 ### Arrays: transforming
 
 ```goose
-fn map<T, F>(xs: T[:])                          // -> U[>..], U the block's result type
-fn filter<T, F>(xs: T[:]) -> T[>..]
-fn fold<T, A, F>(xs: T[:], acc: A) -> A         // acc = F(acc, x)
-fn sum<T>(xs: T[:]) -> T                        // from default<T>()
+fn map<T, F>(xs: const T[:])                    // -> U[>..], U the block's result type
+fn filter<T, F>(xs: const T[:]) -> T[>..]
+fn fold<T, A, F>(xs: const T[:], acc: A) -> A   // acc = F(acc, x)
+fn sum<T>(xs: const T[:]) -> T                  // from default<T>()
 fn concat<T>(a: T[:], b: T[:]) -> T[>..]
 ```
 
@@ -287,7 +363,8 @@ let total = fold(xs, 0.0) { a, x => a + x };
 
 ```goose
 fn fill<T>(xs: T[:], v: T)
-fn copy_into<T>(dst: T[:], src: T[:])           // equal lengths; first to last
+fn copy_from<T>(dst: T[:], src: T[:])           // equal lengths; first to last
+fn copy_into<T>(dst: T[:], src: T[:])           // deprecated name of copy_from; a call warns
 fn reverse<T>(xs: T[:])
 fn sort<T>(xs: T[:])                            // by <; sort(xs) { a, b => ... } by the block
 fn stable_sort<T>(xs: T[:])                     // natural merge sort; one temporary of xs.len elements
@@ -295,9 +372,13 @@ fn to_lower(s: u8[:])                           // ASCII, in place
 fn to_upper(s: u8[:])
 ```
 
-`copy_into` preserves its element-by-element, first-to-last semantics. For a
-checked copy that preserves the source values when the slices overlap, use the
-language operation `dst.move_from(src)` (fixed-size, copyable elements).
+`copy_from` preserves its element-by-element, first-to-last semantics.
+`dst.copy_from(src)` reads the same way the call behaves: it copies from
+`src` into `dst`. `copy_into` is that function under its old name. The
+arguments are unchanged, and a call warns (spec §7.15) and names
+`copy_from`. For a checked copy that preserves the source values when the
+slices overlap, use the language operation `dst.move_from(src)` (fixed-size,
+copyable elements).
 
 `sort` is a pattern-defeating quicksort based on pdqsort and Rust's
 ipnsort. It is unstable (the order it leaves equal elements in is
@@ -360,14 +441,14 @@ let smallest = q.heap_pop();
 ### Strings
 
 ```goose
-fn format_int<B>(out: B&, v: i64, base: i64, width: i64, padc: u8)   // base 2..36, right-aligned
-fn format_uint<B>(out: B&, v: u64, base: i64, width: i64, padc: u8)   // B: u8[>..] or u8[..k]
-fn format_flt(out: u8[>..]&, v: f64, decimals: i64)        // fixed decimals, the exact value rounded half up; inf/-inf/nan as print writes them
-fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool        // optional sign, whole string; false outside i64
-fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool       // optional '+', whole string; false on '-' or outside u64
-fn parse_flt(s: u8[:]) -> f64, bool                        // sign, fraction, exponent; correctly rounded
-fn format_uleb(out: u8[>..]&, v: i64)                     // LEB128 (3.6), 1-10 bytes
-fn parse_uleb(s: u8[:]) -> i64, i64                       // value and byte count; 0, 0 if malformed
+fn format_int<B>(out: B&, v: i64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ')   // base 2..36, right-aligned; aborts outside it
+fn format_uint<B>(out: B&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ')   // B: u8[>..] or u8[..k]
+fn format_flt<B>(out: B&, v: f64, decimals: i64)   // fixed decimals, the exact value rounded half up; inf/-inf/nan as print writes them; B: u8[>..] or u8[..k]
+fn parse_int(s: u8[:], base: i64 = 10) -> i64, bool        // optional sign, whole string; false outside i64 or base 2..36
+fn parse_uint(s: u8[:], base: i64 = 10) -> u64, bool       // optional '+', whole string; false on '-' or outside u64 or base 2..36
+fn parse_flt(s: u8[:]) -> f64, bool                        // sign, fraction, exponent, or inf/-inf/nan; correctly rounded
+fn format_uleb<B>(out: B&, v: i64)                        // LEB128 (3.6), 1-10 bytes; B: u8[>..] or u8[..k]
+fn parse_uleb(s: u8[:]) -> i64, i64                       // value and byte count; 0, 0 if malformed or not shortest
 fn compare(a: u8[:], b: u8[:]) -> i64                      // bytewise: -1, 0, 1
 fn trim(s: u8[:]) -> u8[:]                                 // ASCII whitespace; a sub-slice
 fn trim_start(s: u8[:]) -> u8[:]                           fn trim_end(s: u8[:]) -> u8[:]
@@ -381,6 +462,7 @@ fn words(s: u8[:]) -> const u8[:][>..]                     // split at runs of A
 fn each_word<F>(s: u8[:])                                  // F(word)
 fn join<T>(out: u8[>..]&, parts: T[:], sep: u8[:])         // T any u8 array/slice type
 fn format_replaced(out: u8[>..]&, s: u8[:], old: u8[:], with: u8[:])
+fn decode_utf8(s: u8[:]) -> i64, i64                       // code point and byte count; 0, 0 on empty
 fn each_utf8<F>(s: u8[:])                                  // F(codepoint); malformed bytes give 0xFFFD
 fn push_utf8(out: u8[>..]&, cp: i64)                       // 0xFFFD's bytes for cp outside 0..0x10FFFF
 fn ascii::is_digit(c: u8) -> bool                          // '0'-'9'
@@ -389,14 +471,17 @@ fn ascii::is_alnum(c: u8) -> bool                          // either
 fn ascii::hex_value(c: u8) -> i64                          // 0-15 for 0-9, a-f, A-F; -1 otherwise
 ```
 
-The builtins `format`/`str`/`print` do the plain rendering of scalars and
-strings; the functions here add control over the output, and parsing. In
+The builtins `format`, `str`, and `print` handle default rendering of scalars
+and strings; the functions here add formatting control and parsing. In
 base 10, `format_int` and `format_uint` write the same text as `format`
-(after any padding) and run as fast. `parse_flt` gives the double nearest to
-the decimal, as C's `strtod` does, so a float's text from `print` or
-`format` reads back as the same value. Strings are `u8` arrays: input is a
-`u8[:]`, output goes to a `u8[>..]&` builder, and storage is a `u8[]` or
-`u8[..k]`.
+(after any padding) and run as fast. A nonpositive `width` adds no padding.
+`format_int` and `format_uint` abort
+when `base` is outside 2..36; `parse_int` and `parse_uint` return `false`
+for such a base. `parse_flt` gives the double nearest to the decimal, as C's
+`strtod` does, so a float's text from `print` or `format` reads back as the
+same value, including the `inf`, `-inf` and `nan` they write for the
+non-finite values. Strings are `u8` arrays: input is a `u8[:]`, output goes
+to a `u8[>..]&` builder, and storage is a `u8[]` or `u8[..k]`.
 
 `split_once` cuts s at the first sep, as Go's `strings.Cut` does: the part
 before and the part after, read-only slices into s, and `true`. When sep is
@@ -420,12 +505,19 @@ while i < text.len && ascii::hex_value(text[i]) >= 0 {
 print(v, " ", i, " ", ascii::is_alpha(text[i + 1]));   // 8075 4 true
 ```
 
-`each_utf8` decodes as the WHATWG decoder does. A sequence cut short, an
-overlong form, a surrogate or a code point past 0x10FFFF gives one 0xFFFD
-for each maximal subpart (Unicode §3.9), and the byte that broke a sequence
-starts the next one: `[0xC3, 'A']` gives 0xFFFD and then `A`. `push_utf8`
-writes a surrogate as the three bytes of its own code, which is how `json`
-keeps a lone `\u` escape.
+`decode_utf8` returns the first code point and the number of bytes it
+consumed (1–4), or `0, 0` for an empty slice. A NUL byte is `0, 1`.
+For example, `decode_utf8("€x")` returns `0x20AC, 3`, and
+`decode_utf8([0xE2, 0x82, 'x'])` returns `0xFFFD, 2`, leaving `x` for
+the next call. Positions remain byte offsets, so advancing by the
+returned count walks the slice without copying or rescanning its prefix.
+
+Both `decode_utf8` and `each_utf8` decode as the WHATWG decoder does.
+A sequence cut short, an overlong form, a surrogate or a code point past
+0x10FFFF gives one 0xFFFD for each maximal subpart (Unicode §3.9), and the
+byte that broke a sequence starts the next one: `[0xC3, 'A']` gives 0xFFFD
+and then `A`. `push_utf8` writes a surrogate as the three bytes of its own
+code, which is how `json` keeps a lone `\u` escape.
 
 ```goose
 var line: u8[>..] = [];
@@ -456,8 +548,7 @@ number of places: `format_flt(out, 0.1, 20)` writes
 `format_flt(out, 2.675, 2)` writes `2.67`, since the double nearest 2.675
 is just below it. Only a value that is exactly halfway rounds differently
 from `printf`, which rounds half to even: `format_flt(out, 0.125, 2)`
-writes `0.13`. The plain `format` writes the shortest text that reads back
-as the same value.
+writes `0.13`. Built-in `format` writes the shortest text that parses back to the same value.
 
 ## exception
 
@@ -738,6 +829,34 @@ the allocated slot.
 A root owner cannot be copied to a worker; worker-local pools are allowed.
 See [the migration plan](design/root_structs.md#separate-follow-up-reusable-pools-in-the-stdlib).
 
+**Linear handles** (experimental, [reference §14](reference.md#linear-handles)):
+
+```goose
+trusted fn take<T>(pool: slot_pool<T>&, value: T) -> linear T&
+trusted fn take_with<T, F>(pool: slot_pool<T>&) -> linear T&
+trusted fn release<T>(pool: slot_pool<T>&, h: linear T&)
+trusted fn release<T, F>(pool: slot_pool<T>&, h: linear T&)
+fn release_all<T, F>(pool: slot_pool<T>&)
+```
+
+`take` and `take_with` choose a slot as `alloc_ref` and `alloc_with` do and
+return it as a `linear T&`, which the checker holds its holder to passing to
+`release` exactly once. `release` frees the slot. For a `T` with linear fields
+it takes a block, which is given the element as `it` and must `take` every
+linear field of it; the checker rejects a release that leaves one. A handle
+kept in a field and taken out again no longer names its pool to the
+checker, so `release` checks that the handle is a slot of this pool when it
+runs and aborts otherwise. `release_all` pops every element, live or free,
+and moves it to its block to be emptied, a released one holding nothing; it
+leaves the pool empty, which a local pool of linear-holding elements must be
+where its scope ends. A pool whose elements hold slots of the same pool
+cannot be emptied that way (its links would dangle as it shrinks), so it is
+a global. For such elements, the non-linear operations are compile errors
+(`const assert !holds_linear<T>`): a slot freed by index would be reused with
+whatever its element still held. For elements that hold no linear values
+they stay beside the linear ones, unchecked. The fields `items` and
+`free_slots` are bookkeeping no code outside the pool should write.
+
 ## slice_pool
 
 `import slice_pool;` provides reusable contiguous runs of fixed-size elements.
@@ -752,7 +871,20 @@ fn alloc_copy<T>(pool: slice_pool<T>&, src: T[:]) -> T[:]
 fn free_slice<T>(pool: slice_pool<T>&, s: T[:])
 fn realloc_slice<T>(pool: slice_pool<T>&, s: T[:], n: i64) -> T[:]
 fn recycle_all<T>(pool: slice_pool<T>&)
+fn trim(pool: slice_pool<u8>&) -> bool
+
+// Linear runs (experimental, reference §14):
+trusted fn take_slice<T>(pool: slice_pool<T>&, n: i64) -> linear T[:]
+trusted fn take_copy<T>(pool: slice_pool<T>&, src: T[:]) -> linear T[:]
+trusted fn release<T>(pool: slice_pool<T>&, s: linear T[:])
+trusted fn resize<T>(pool: slice_pool<T>&, s: linear T[:], n: i64) -> linear T[:]
 ```
+
+The linear forms are `alloc_slice`, `alloc_copy`, `free_slice` and
+`realloc_slice` with the run typed `linear T[:]`: its holder must pass it to
+`release`, or to `resize`, which returns the run that replaces it, exactly
+once. An empty run holds nothing and is released harmlessly. Elements with
+linear fields of their own are not supported in a run.
 
 ```goose
 import slice_pool;
@@ -809,6 +941,24 @@ double free can.
 metadata nodes. It retains initialized values, backing storage and existing
 views; the next allocation starts at index zero.
 
+`trim` returns the physical memory of a `u8` pool's free runs to the OS (and
+on Windows their commit charge), as `trim_memory` does above stack tops:
+it discards the complete pages inside every free span, and they read back as
+zeros, the value `alloc_slice` gives them anyway. Free spans have merged with
+their neighbors, so only a page that also holds a live element is kept. Live
+runs, views and `items.len` stay as they are, and the address range stays
+reserved, so the process's virtual size does not drop. An allocation that
+reuses a span takes its pages again. Like `trim_memory`, it is explicit:
+freeing stays as cheap as before, and a long-running program calls `trim`
+after closing large buffers, not after every free. Reading a freed run is an
+application error, but without `trim` such a read sees the run's old bytes
+until the pool reuses it; after `trim` it sees zeros, so adding a `trim` call
+can change what a program that still reads freed runs does. On Windows a
+stale view that reads a discarded page commits it again, so reading freed
+runs undoes the trim for those pages. It is limited to `u8` because a
+discarded page must read back as a valid element. `false` means an OS
+request failed.
+
 The owner follows the same placement, serialization and worker restrictions as
 `slot_pool`: serialize eligible `items` separately, and construct worker-local
 owners rather than transferring root owners. `alloc_slice` constructs defaults
@@ -839,6 +989,9 @@ fn lerp<T>(a: vec3<T>, b: vec3<T>, t: T) -> vec3<T>
 fn xy<T>(v: vec3<T>) -> vec2<T>                 // also xy(vec4), xyz(vec4)
 ```
 
+None of the functions keeps a bounds check, so a `checkfree` function
+(spec §7.14) can call them.
+
 Elementwise `+ - * /` are built into the language (`a + b`, `p - q`), and
 so is unary minus on a float or signed integer vector (`-v`). `*` and `/`
 also broadcast a scalar in either order: `v * 2.0`, `v / length(v)`,
@@ -846,6 +999,116 @@ also broadcast a scalar in either order: `v * 2.0`, `v / length(v)`,
 scalar converts to the component type, so an `f64` variable scaling a
 `float3` needs an explicit `as f32`. Per-component
 `min`/`max` is written out (`min(a.x, b.x)`).
+
+## mat
+
+Square matrices for 2D and 3D transforms, over `vec`'s vectors. The names
+are GLSL's, and glm's where GLSL has none.
+
+```goose
+type float2x2 = float2[2]   float3x3 = float3[3]   float4x4 = float4[4]   // and double2x2/3x3/4x4
+let float4x4_identity                              // all six aliases
+
+fn mul<T>(a: vec4<T>[4], b: vec4<T>[4]) -> vec4<T>[4]   // GLSL a * b: b, then a
+fn mul<T>(m: vec4<T>[4], v: vec4<T>) -> vec4<T>         // GLSL m * v
+fn mul<T>(v: vec4<T>, m: vec4<T>[4]) -> vec4<T>         // GLSL v * m
+fn transpose<T>(m: vec4<T>[4]) -> vec4<T>[4]            // these for all three sizes
+fn determinant<T>(m: vec4<T>[4]) -> T
+fn inverse<T>(m: vec4<T>[4]) -> vec4<T>[4]
+fn outer_product<T>(c: vec4<T>, r: vec4<T>) -> vec4<T>[4]
+fn row<T>(m: vec4<T>[4], i: i64) -> vec4<T>             // a column is m[i]
+fn to3x3<T>(m: vec4<T>[4]) -> vec3<T>[3]                // GLSL mat3(m4); also to2x2(3x3)
+fn to4x4<T>(m: vec3<T>[3]) -> vec4<T>[4]                // GLSL mat4(m3); also to3x3(2x2)
+
+// 3D, as 4x4s
+fn translate<T>(t: vec3<T>) -> vec4<T>[4]     fn scale<T>(s: vec3<T>) -> vec4<T>[4]
+fn rotate<T>(axis: vec3<T>, angle: T) -> vec4<T>[4]     // also rotate_x/y/z(angle)
+fn perspective<T>(fovy: T, aspect: T, near: T, far: T) -> vec4<T>[4]
+fn ortho<T>(left, right, bottom, top, near, far: T) -> vec4<T>[4]
+fn ortho<T>(left, right, bottom, top: T) -> vec4<T>[4]  // near -1, far 1: for 2D
+fn look_at<T>(eye: vec3<T>, target: vec3<T>, up: vec3<T>) -> vec4<T>[4]
+fn transform_point<T>(m: vec4<T>[4], p: vec3<T>) -> vec3<T>    // w = 1, divided by w
+fn transform_vector<T>(m: vec4<T>[4], v: vec3<T>) -> vec3<T>   // w = 0
+// 2D, as homogeneous 3x3s
+fn translate<T>(t: vec2<T>) -> vec3<T>[3]     fn scale<T>(s: vec2<T>) -> vec3<T>[3]
+fn rotate<T>(angle: T) -> vec3<T>[3]                    // counterclockwise
+fn transform_point<T>(m: vec3<T>[3], p: vec2<T>) -> vec2<T>    // and transform_vector
+```
+
+None of the functions but `row`, whose index is checked, keeps a bounds
+check, so a `checkfree` function (spec §7.14) can call them.
+
+A matrix is a fixed array of its columns, as in GLSL: `m[i]` is column
+`i`, `m[3]` a 4x4's translation, and `m[i].y` the element in row 1 of it.
+A 4x4's bytes are what a std140 or std430 block holds for a GLSL `mat4`
+(a 2x2's are std430's `mat2`); a `mat3` pads each column to 16 bytes, so
+send a 3x3 as `to4x4(m)` and read it as a `mat4`.
+The language's elementwise operators (spec §6.1) give `a + b`, `a - b`,
+`-m` and `m * 2.0`, as GLSL does. But **`a * b` of two matrices is
+elementwise as well** (GLSL's `matrixCompMult`); the product is `mul`.
+
+The builders return a transform, as `gfx`'s do; glm's `translate(m, t)` is
+`mul(m, translate(t))`. `mul(a, b)` applies `b` first, so a model matrix is
+`mul(translate(p), mul(rotate(axis, angle), scale(s)))`.
+`rotate` turns counterclockwise looking down the axis toward the origin,
+and normalizes the axis. `perspective`, `ortho` and `look_at` are
+right-handed, into SDL_GPU's clip space as `gfx`'s are: y up and depth
+from 0 at `near` to 1 at `far` (glm's `perspectiveRH_ZO`, `orthoRH_ZO`,
+`lookAtRH`). The four-argument `ortho` is the six-argument one with near
+-1 and far 1, so a 2D scene's z = 0 is at depth 0.5 with room on both
+sides; glm's, made for GL's depth range, is not. `look_at` is NaN where
+`up` is parallel to the direction of view.
+
+The functions are generic over `f32` and `f64`, and the argument types
+pick one, never the type the result is assigned to. A literal adapts to
+the other arguments, but a typed `f64` such as `radians(60.0)` makes the
+call `f64` and an `f32` beside it widens: `perspective(radians(60.0),
+aspect, 0.1, 100.0)` is a `double4x4` even with `aspect: f32`. Write
+`radians(60.0 as f32)` for a `float4x4`, and `rotate_z(0.5 as f32)` where
+every argument is a literal.
+
+## quat
+
+Quaternions for 3D rotations, with glm's names, and their conversions to
+and from `mat`'s matrices, which `quat` imports.
+
+```goose
+struct quat<T> { x: T, y: T, z: T, w: T }          // w the scalar part
+type floatq = quat<f32>     doubleq = quat<f64>
+let floatq_identity         let doubleq_identity
+
+fn mul<T>(a: quat<T>, b: quat<T>) -> quat<T>            // b, then a
+fn rotate<T>(q: quat<T>, v: vec3<T>) -> vec3<T>
+fn angle_axis<T>(angle: T, axis: vec3<T>) -> quat<T>
+fn to_angle_axis<T>(q: quat<T>) -> T, vec3<T>
+fn rotation<T>(from: vec3<T>, to: vec3<T>) -> quat<T>  // the shortest arc
+fn quat_look_at<T>(direction: vec3<T>, up: vec3<T>) -> quat<T>
+fn slerp<T>(a: quat<T>, b: quat<T>, t: T) -> quat<T>    // and nlerp
+fn from_euler<T>(e: vec3<T>) -> quat<T>                 fn euler_angles<T>(q: quat<T>) -> vec3<T>
+fn mat3_cast<T>(q: quat<T>) -> vec3<T>[3]               // and mat4_cast
+fn compose<T>(t: vec3<T>, q: quat<T>, s: vec3<T>) -> vec4<T>[4]   // scale, rotate, move
+fn quat_cast<T>(m: vec3<T>[3]) -> quat<T>               // or a 4x4
+fn conjugate<T>(q: quat<T>) -> quat<T>                  fn inverse<T>(q: quat<T>) -> quat<T>
+fn dot, length, length_sq, normalize                    // as vec's
+```
+
+None of the functions keeps a bounds check, so a `checkfree` function
+(spec §7.14) can call them. They are generic over `f32` and `f64` as
+`mat`'s are. A rotation is a unit quaternion. `a + b`, `-q` and
+`q * 2.0` are the language's elementwise operators, and so is **`a * b`:
+the Hamilton product is `mul`**. `angle_axis` turns as `mat`'s
+`rotate(axis, angle)` does and normalizes the axis (note the argument
+order, glm's, against `rotate`'s). `from_euler` and `euler_angles` are
+glm's `quat(vec3)` and `eulerAngles`: x, then y, then z, in radians. At a
+yaw of ±π/2, where pitch and roll turn about one axis, `euler_angles`
+splits the turn between them as rounding falls, but the three angles
+always rebuild the rotation, which glm's do not. `quat_cast` of a rotation
+matrix gives `q` or `-q`, the same rotation; a matrix with a scale in it
+gives a quaternion that is not unit length. `compose(t, q, s)` is
+`mul(translate(t), mul(mat4_cast(q), scale(s)))` without the products, the
+usual model matrix of an object's position, orientation and scale.
+`quat_look_at`, like `look_at`, is NaN where `up` is parallel to
+`direction`.
 
 ## math
 
@@ -863,7 +1126,9 @@ allows. The other functions for which C sets errno (`sin` to `tanh`) are
 libm's own functions under runtime names (`gs_exp`, `gs_expf`, ...), which
 gcc and clang are told depend only on their arguments. Since Goose has no
 errno, a call does not make the C compiler reload values that a loop
-around the call holds in registers. An integer argument converts to both
+around the call holds in registers. Both compilers still know them as
+libm's, so they fold constant arguments and combine `sin` and `cos` of one
+value into one `sincos` call where the C library has it. An integer argument converts to both
 widths equally well, so the call has to name one (`sqrt(n as f64)`);
 `sqrt(n * 0.5)` calls the `f64` version, as `sqrt(0.5)` does.
 
@@ -916,7 +1181,8 @@ fn wrap_angle(x: f64) -> f64                                   // into [-PI, PI)
   `0.75`. A tiny negative `x` rounds to `1.0`, as in GLSL.
 - `inverse_lerp(a, b, v)` undoes `lerp(a, b, t)`: 0 at `a`, 1 at `b`, and
   not clamped, so `v` past `b` gives more than 1. It is NaN or an infinity
-  when `a == b`.
+  when `a == b`, and also when `b - a` or `v - a` overflows the type, as
+  for edges near opposite ends of its range.
 - `smoothstep(edge0, edge1, x)` is 0 up to `edge0`, 1 from `edge1`, and
   `3t² - 2t³` of the clamped `t = inverse_lerp(edge0, edge1, x)` between.
   Edges in reverse run it backwards. Equal edges, which GLSL leaves
@@ -930,12 +1196,16 @@ for an infinity. `NAN`'s sign is unspecified.
 `INF` and `NAN` take the type the context asks for, as `PI` does
 (`let inf32: f32 = INF;`).
 
+The libm functions are `extern fn`s and the ones above keep no bounds
+check, so a `checkfree` function (spec §7.14) can call any of math.
+
 ## os
 
 A small interface to `src/runtime/runtime_os.h`:
 
 ```goose
 fn read_file(path: const u8[:], out: u8[>..]&) -> bool     // appends the whole file
+fn read_file(path: const u8[:], offset: i64, max: i64, out: u8[>..]&) -> i64
 fn write_file(path: const u8[:], data: const u8[:]) -> bool
 fn write_file_atomic(path: const u8[:], data: const u8[:]) -> bool   // the old file or all of the new
 fn append_file(path: const u8[:], data: const u8[:]) -> bool
@@ -961,7 +1231,15 @@ fn clock() -> f64                                    // monotonic, high resoluti
 fn time_ns() -> i64         fn clock_ns() -> i64
 fn sleep(seconds: f64)      fn sleep_ms(ms: i64)
 fn random_seed() -> u64                              // entropy, for rng
+fn random_bytes(out: u8[:]) -> bool                  // cryptographic; false: the OS gave none
 ```
+
+The offset overload of `read_file` opens and seeks the file on each call.
+It appends up to `max` bytes from the zero-based byte offset and returns
+the number appended, with a short count at EOF. It returns `-1` on an
+open, seek, or read error or for a negative offset or count, leaving the
+builder unchanged. Reuse a builder between calls to bound memory use
+when processing a large file.
 
 `trim_memory` asks the OS to discard complete pages beyond every current
 data-stack top in the calling thread program, including its globals and
@@ -988,6 +1266,18 @@ path is refused, and the call returns `false`, if it is longer than 4095
 bytes, contains a NUL byte, or (on Windows) is not valid UTF-8, because a
 path that was cut short or decoded another way could name a different
 file.
+
+`random_bytes` fills its argument from the operating system's
+cryptographically secure generator, for keys, nonces and other secrets:
+`getentropy` on macOS, Linux and the BSDs, and `ProcessPrng` on Windows 10
+and later (`RtlGenRandom` before that), looked up at run time so that a
+program links no further library. `false` means the OS gave no bytes; the
+contents of `out` are then not to be used. On Linux there is no fallback to
+`/dev/urandom`, which can answer before the kernel's generator is seeded, so
+`random_bytes` returns `false` on a kernel before 3.17 or in a sandbox that
+denies `getrandom`. `random_seed` takes its value the same way, and falls back to a mix of
+the clocks only if that fails, so it is not for secrets. `std`'s `rng` is
+never for secrets.
 
 `read_file` appends nothing when it fails. `read_stdin` appends the bytes
 unchanged, on Windows too, where the C library's text mode would turn each
@@ -1114,6 +1404,7 @@ fn read_f32le(data: const u8[:], at: i64) -> f32, bool    // and read_f32be
 fn read_f64le(data: const u8[:], at: i64) -> f64, bool    // and read_f64be
 fn read_bytes(data: const u8[:], at: i64, size: i64) -> const u8[:], bool
 fn read_name(data: const u8[:], at: i64, width: i64) -> const u8[:], bool
+fn read_cstring(data: const u8[:], at: i64) -> const u8[:], bool
 ```
 
 Offsets and sizes are bytes. Negative values, truncated fields and offsets
@@ -1127,6 +1418,20 @@ included.
 before its first NUL, or all `width` bytes if there is no NUL. It does not
 validate padding or interpret the bytes as a particular text encoding.
 
+Use `read_cstring` for adjacent NUL-terminated strings. It borrows the bytes
+before the first NUL, without checking their encoding. A NUL at the start
+gives an empty slice and `true`. If the input ends first, even at the end
+of a subreader, the read returns an empty slice and `false`. Unlike
+`read_name`, the cursor form consumes just the bytes and their terminator.
+
+```goose
+var names = binary::reader("one\0two\0");
+let first, ok = binary::read_cstring(names);
+assert(ok && first == "one" && names.pos == 4);
+let second, found = binary::read_cstring(names);
+assert(found && second == "two" && names.pos == 8);
+```
+
 ### Cursor and bounded subreaders
 
 ```goose
@@ -1136,6 +1441,7 @@ fn read_u8(r: Reader&) -> u8, bool
 fn read_u16le(r: Reader&) -> u16, bool    // every offset read has a cursor form
 fn read_bytes(r: Reader&, size: i64) -> const u8[:], bool
 fn read_name(r: Reader&, width: i64) -> const u8[:], bool
+fn read_cstring(r: Reader&) -> const u8[:], bool
 fn skip(r: Reader&, size: i64) -> bool
 fn subreader(r: Reader&, size: i64) -> Reader, bool
 ```
@@ -1209,6 +1515,8 @@ Base64 as RFC 4648 §4 defines it: the standard alphabet (`A`-`Z`, `a`-`z`,
 ```goose
 fn encode(out: u8[>..]&, src: const u8[:])            // appends 4 characters per 3 bytes, padded
 fn decode(out: u8[>..]&, src: const u8[:]) -> bool    // appends the bytes; false if src is invalid
+fn encode_url(out: u8[>..]&, src: const u8[:])        // URL and filename alphabet, no padding
+fn decode_url(out: u8[>..]&, src: const u8[:]) -> bool
 ```
 
 `decode` accepts only whole groups of four characters, the last of which
@@ -1218,15 +1526,26 @@ It does not require the bits left over before the padding to be zero, so
 `Zh==` decodes the same as `Zg==`; most decoders allow this. On invalid
 input it returns `false` and leaves `out` as it was.
 
+`encode_url` and `decode_url` use the URL and filename alphabet (RFC 4648
+§5): `-` and `_` in place of `+` and `/`, with no `=` padding. `decode_url`
+accepts only the spelling `encode_url` would produce. It rejects whitespace,
+padding, a one-character final group and nonzero unused bits (`Zg` is valid,
+`Zh` is not). Like `decode`, it appends on success and leaves `out` unchanged
+on failure.
+
 ```goose
 var text: u8[>..] = [];
 base64::encode(text, "foobar");              // "Zm9vYmFy"
 var bytes: u8[>..] = [];
 if !base64::decode(bytes, text) { abort("not base64"); }
+
+let pair: u8[2] = [251, 255];
+var name: u8[>..] = [];
+base64::encode_url(name, pair);              // "-_8"
 ```
 
 The codec computes the alphabet rather than looking it up, so the C
-compiler vectorizes both loops. Both are also `simd fn`s (spec §7.12): when
+compiler can vectorize the loops. All four functions are `simd fn`s (spec §7.12): when
 clang builds for x86-64, they run as AVX2 or AVX-512 code on a CPU that
 supports it, several times faster than with the baseline SSE2.
 
@@ -1352,9 +1671,8 @@ it found the text malformed, such as
 `json: expected ',' or '}' at byte 41`. The nodes before that point have
 already been pushed.
 
-The parser is a single loop
-that keeps the open containers on a stack of its own, so nesting of any
-depth can be parsed. `member` and the accessors accept a null node, so
+The parser is a single loop that tracks open containers on its own stack, so
+it can parse arbitrary nesting depth. `member` and the accessors accept a null node, so
 lookups can be chained. Duplicate keys stay in the tree, and `member` finds
 the first.
 
@@ -1561,7 +1879,17 @@ or, for source written in the program, relative to the program's file. The
 dialect is that of cute_spirv (`third_party/cute_spirv`): there are no
 doubles and no geometry or tessellation stages, uniform blocks have no
 instance names, and each storage buffer block holds one runtime array
-(`buffer B { vec4 items[]; };`).
+(`buffer B { vec4 items[]; };`). Storage images are `image2D` and `image3D`
+with one of the formats `rgba32f`, `rgba16f`, `rg32f`, `rg16f`, `r32f`,
+`r16f`, `rgba8`, `rg8`, `r8`, `rgba8ui` and `r32ui`
+(`layout(set = 1, binding = 0, r8) uniform writeonly image3D vol;`); the
+last two are read and written as `uvec4`, and a 2D image of either may be
+declared `uimage2D`. An atomic's result can be used, as in
+`items[atomicAdd(count[0], 1u)] = v;`: the HLSL and MSL output compute it
+ahead of its statement, so it cannot be where it might go unevaluated (an
+operand of `&&`, `||` or `?:`, or a do-while condition), nor follow an
+assignment, an increment, a function call, or a read of the variable it
+changes, in the same statement.
 
 Resources go where SDL_GPU expects them, which the compiler checks:
 
@@ -1585,27 +1913,77 @@ read-write resources are instead passed to `begin_compute` in binding order.
 fn open(title: const u8[:], width: i64, height: i64) -> bool        // and (..., flags)
 fn open_headless(width: i64, height: i64) -> bool                   // no window; and (..., flags)
 fn close()
-fn frame() -> bool          // ends the frame drawn since the last call; false once asked to close
+fn frame() -> bool          // ends the frame drawn since the last call; false once asked to close or the device is lost
 fn quit()                   // frame() returns false next
 fn flush()                  // submit everything and wait for the GPU
 fn error() -> u8[>..]       // why the last failing call failed
 fn check()                  // abort if the program has misused gfx
-fn driver() -> u8[>..]      // "direct3d12", "vulkan" or "metal"
+fn driver() -> u8[>..]      // "direct3d12", "vulkan" or "metal": the backend in use
 fn set_title(title: const u8[:])
+fn set_fullscreen(on: bool) -> bool   fn fullscreen() -> bool   fn maximize()
 fn screen() -> Texture      fn screen_depth() -> Texture      fn screen_size() -> int2
+fn pixel_density() -> f32   fn display_scale() -> f32
 fn time() -> f64            fn delta_time() -> f64            fn frame_count() -> i64
+fn native_window() -> u64   fn native_display() -> u64        fn native_kind() -> i64
+fn presented(shown: bool)   fn needs_present() -> bool        // WINDOW_ONLY
 ```
 
 Flags for `open`: `WINDOW_RESIZABLE`, `WINDOW_HIDDEN`, `WINDOW_FULLSCREEN`,
 `NO_VSYNC`, `DEBUG` (validation layers where installed; on in a debug build of
-the layer). With `GOOSE_GFX_HEADLESS=1` in the environment, `open` opens no
-window; the test runners use this. The screen is an RGBA8 texture the size
-of the window in pixels, with a depth texture. A frame draws into it, and
-`frame()` shows it. A window has the width and height that `open` gives, in
-the display's own coordinates, and it has every pixel the display has in
-that area. On a high-density display, that is more pixels than its width
-and height; `screen_size()` counts these pixels, and the mouse position is
+the layer), `WAIT_WHEN_IDLE`, `WINDOW_ONLY` (below), and at most one of
+`VULKAN`, `D3D12` and `METAL`, the backend to make the device on. Without
+one, SDL picks: Direct3D 12 on Windows, Metal on Apple's systems, Vulkan
+elsewhere. With one, `open` makes the device there or fails, and `error()`
+names the backend it asked for; it never falls back to another. A program
+that would rather fall back opens again without the flag.
+`SDL_GPU_DRIVER=vulkan` (or `direct3d12`, `metal`) in the environment
+overrides both. With
+`GOOSE_GFX_HEADLESS=1` in the environment, `open` opens no window; the test
+runners use this. The screen is an RGBA8 texture the size of the window in
+pixels. Its depth texture is made on the first `screen_depth()`, which
+`begin_screen` calls; a 2D program that needs no depth draws with
+`begin_pass(screen(), Texture { 0 }, clear)`. A frame draws into the screen,
+and `frame()` shows it. A window has the width and height that `open` gives,
+in the display's own coordinates, and it has every pixel the display has in
+that area. On a high-density display, that is more pixels than its width and
+height; `screen_size()` counts these pixels, and the mouse position is
 reported in them.
+
+`pixel_density()` is the screen's pixels per unit of those coordinates: 2 on
+most high-density displays, 1 elsewhere, including Windows at any scale
+setting. `display_scale()` is that times the system's content scale, what the
+system draws its own text and controls at: 2 on a high-density Mac, 1.5 on
+Windows set to 150%. Both are SDL's values for the window, 1 when headless or
+with no window open, and they change as the window moves between displays, so
+a program that follows them reads them each frame. They only report: gfx and
+ui apply neither, and how big to draw is the program's choice. For a ui the
+size of the system's own, pass `display_scale()` to `ui::set_scale`.
+
+With `WAIT_WHEN_IDLE`, `frame()` shows the screen only when something used
+the GPU since the last call or the window needs it redrawn. After a frame that
+drew nothing, the next `frame()` waits for an event, up to a second (16 ms
+while a gamepad is open and the window has focus), unless `quit()` was
+called; `delta_time()` leaves the wait out, so a timer that runs while idle
+reads `time()`. A resize leaves the screen black, so the program redraws
+when `screen_size()` changes.
+
+With `WINDOW_ONLY`, `open` makes the window, its input, events and time, but
+no GPU device, so another renderer draws into the window; a call that needs
+the device is a misuse. `native_window()` is the handle to draw into: a
+`CAMetalLayer` on Apple's systems, the `HWND` on Windows, the `ANativeWindow`
+on Android (a new one each time the app comes back to the foreground, 0 in the
+background), the `wl_surface` or X11 window on Linux, and 0 headless. On
+Linux, `native_display()` is the `wl_display` or `Display*`, and
+`native_kind()` says which, `NATIVE_WAYLAND` or `NATIVE_X11`. Another video
+driver, or another platform, fails the `open`. With `WAIT_WHEN_IDLE` as well,
+the renderer calls `presented(shown)` each frame, and a frame that showed
+nothing makes the next `frame()` wait; `needs_present()` is true while the
+window needs its image again. `presented()` without `WINDOW_ONLY` is a misuse.
+
+`set_fullscreen` makes the window borderless fullscreen at the desktop's
+resolution, or a window again. It returns false if the window can't change,
+and when headless. SDL changes it asynchronously, so `fullscreen()` can lag a
+frame or two behind. `maximize` fills the desktop as a window.
 
 ```goose
 guard gfx::open("demo", 1280, 720) else { abort(str("gfx: ", gfx::error())); }
@@ -1617,12 +1995,17 @@ while gfx::frame() {
 gfx::close();
 ```
 
-Errors: a call that can fail for reasons outside the program returns false or
-a zero handle, and `error()` says why. A call that the program should not
+Errors: a call that fails for external reasons returns `false` or a zero
+handle, and `error()` returns the reason. A call that the program should not
 have made is printed when it happens and skipped, and the program aborts at
 the next `frame()`, `check()`, read back or `close()`. Examples are a draw
 with no pipeline bound, a texture the shader samples left unbound, a
 released handle, and a uniform struct of the wrong size.
+
+A lost GPU device (Vulkan's `VK_ERROR_DEVICE_LOST`) is printed once, and
+`frame()` returns false from then on, as if the window were closed, so the
+program can save and exit. Direct3D 12's device removal and Metal's loss
+aren't recognized yet.
 
 ### Input
 
@@ -1636,6 +2019,7 @@ fn mouse_pos() -> float2    fn mouse_delta() -> float2      // in the screen's p
 fn mouse_wheel() -> f32     fn mouse_in_window() -> bool    // over the window, or dragging from it
 fn focused() -> bool                                      // keyboard focus at the last frame()
 fn set_mouse_relative(on: bool) -> bool    fn mouse_relative() -> bool
+fn set_cursor(shape: i64) -> bool                         // a system cursor, CURSOR_*
 fn set_cursor_visible(visible: bool) -> bool    fn cursor_visible() -> bool
 fn inject_key(name: const u8[:], down: bool) -> bool           // as if typed, seen at the next frame()
 fn inject_mouse(x: f32, y: f32, button: i64, down: bool)       // to pixel x, y; button 0 only moves
@@ -1658,7 +2042,7 @@ happened between two frames, which text editing needs. The events are:
 * buttons (`MOUSE_*`, with X1 and X2), with their click count;
 * the wheel.
 
-When headless, gfx uses a clipboard of its own rather than the system's.
+When headless, gfx uses an internal clipboard instead of the system clipboard.
 
 `mouse_pos` reports the mouse's position from the moment the window opens,
 even before the mouse first moves. `mouse_in_window` is true while the
@@ -1683,6 +2067,28 @@ cursor, and `cursor_visible()` reports that effective state inside the window.
 The preference is restored when relative mode is disabled. Hiding a cursor
 without focus fails; showing one always works while gfx is open.
 
+`set_cursor` selects one of the system's cursors, to show what a click on the
+thing under the mouse would do:
+
+| Constant | Cursor |
+|---|---|
+| `CURSOR_DEFAULT` | the arrow |
+| `CURSOR_TEXT` | a text caret |
+| `CURSOR_POINTER` | a hand, over a link or button |
+| `CURSOR_CROSSHAIR` | a crosshair |
+| `CURSOR_WAIT`, `CURSOR_PROGRESS` | busy, and busy but still clickable |
+| `CURSOR_MOVE` | moves in four directions |
+| `CURSOR_NOT_ALLOWED` | no action here |
+| `CURSOR_EW_RESIZE`, `CURSOR_NS_RESIZE` | resizes a side, both ways |
+| `CURSOR_NWSE_RESIZE`, `CURSOR_NESW_RESIZE` | resizes a corner, both ways |
+| `CURSOR_N_RESIZE`, `CURSOR_E_RESIZE`, `CURSOR_S_RESIZE`, `CURSOR_W_RESIZE` | resizes from that side |
+| `CURSOR_NW_RESIZE`, `CURSOR_NE_RESIZE`, `CURSOR_SE_RESIZE`, `CURSOR_SW_RESIZE` | resizes from that corner |
+
+It returns false for any other value or on failure; `error()` gives the
+reason. The shape persists until changed, and visibility and relative mode
+are left as they are. When headless, it checks the shape and changes nothing
+on the desktop. `close()` restores the default cursor.
+
 `focused()` reports keyboard focus, which differs from `mouse_in_window()`.
 `events()` includes `EVENT_FOCUS_GAINED` and `EVENT_FOCUS_LOST` in order with
 other input; these kinds have no payload. Losing focus clears held keys and
@@ -1699,6 +2105,35 @@ The setters simulate their state without touching the system mouse.
 `inject_focus` queues the same transitions for testing; it does not change
 operating-system focus. Closing and reopening resets all these states.
 
+### Gamepads
+
+```goose
+fn gamepad_connected(slot: i64) -> bool
+fn gamepad_changes() -> i64                     // counts connects and disconnects
+fn gamepad_type(slot: i64) -> i64               // SDL's SDL_GamepadType, 0 for an empty slot
+fn gamepad_down(slot: i64, button: i64) -> bool
+fn gamepad_pressed(slot: i64, button: i64) -> bool      // went down since the last frame()
+fn gamepad_released(slot: i64, button: i64) -> bool
+fn gamepad_axis(slot: i64, axis: i64) -> f32    // sticks -1..1, triggers 0..1, no deadzone
+fn gamepad_rumble(slot: i64, low: f32, high: f32, ms: i64) -> bool   // strengths 0..1
+```
+
+Pads take the slots `0` to `MAX_GAMEPADS - 1` as they connect, and a slot
+frees when its pad disconnects, reporting any buttons it held as released.
+Watch `gamepad_changes` to notice either. Buttons follow SDL's standard layout,
+named by position: `GAMEPAD_SOUTH` is A on Xbox and Cross on PlayStation, then
+`GAMEPAD_EAST`, `GAMEPAD_WEST`, `GAMEPAD_NORTH`, `GAMEPAD_BACK`, `GAMEPAD_GUIDE`,
+`GAMEPAD_START`, `GAMEPAD_LEFT_STICK`, `GAMEPAD_RIGHT_STICK`,
+`GAMEPAD_LEFT_SHOULDER`, `GAMEPAD_RIGHT_SHOULDER`, `GAMEPAD_DPAD_UP`,
+`GAMEPAD_DPAD_DOWN`, `GAMEPAD_DPAD_LEFT`, `GAMEPAD_DPAD_RIGHT`. Axes are
+`AXIS_LEFT_X`, `AXIS_LEFT_Y`, `AXIS_RIGHT_X`, `AXIS_RIGHT_Y`,
+`AXIS_LEFT_TRIGGER`, `AXIS_RIGHT_TRIGGER`.
+
+An empty slot reads as nothing held, an axis of 0, and a rumble that returns
+false, as does a pad that cannot rumble. A slot, button or axis outside these
+ranges is a misuse. A machine without gamepad support has no gamepads, which
+is not an error.
+
 ### Buffers
 
 ```goose
@@ -1709,6 +2144,7 @@ fn index_buffer(data: const u8[:]) -> Buffer
 fn update_buffer(b: Buffer, data: const u8[:]) -> bool           // and (b, offset, data)
 fn read_buffer<T>(b: Buffer, out: T[>..]&, count: i64) -> bool   // appends count elements of T
 fn read_buffer(b: Buffer, offset: i64, out: u8[:]) -> bool
+fn copy_buffer(src: Buffer, src_offset: i64, dst: Buffer, dst_offset: i64, size: i64) -> bool
 fn buffer_size(b: Buffer) -> i64
 fn release(b: Buffer)
 ```
@@ -1716,7 +2152,38 @@ fn release(b: Buffer)
 Usage flags: `BUFFER_VERTEX`, `BUFFER_INDEX`, `BUFFER_INDIRECT`,
 `BUFFER_STORAGE` (read by vertex and fragment shaders), `BUFFER_COMPUTE_READ`,
 `BUFFER_COMPUTE_WRITE`. Updates and read backs happen between passes, in
-order with the draws around them; a read back waits for the GPU.
+order with the draws around them; a read back waits for the GPU. So do
+copies from one buffer to another on the GPU, `copy_buffer`, whose sizes and
+offsets are multiples of 4 (Metal's rule on macOS); a copy within one buffer
+is a misuse, as Direct3D 12 can't make a buffer both source and destination.
+
+```goose
+struct Readback { id: u32 }
+fn read_buffer_later(b: Buffer, offset: i64, size: i64) -> Readback
+fn read_texture_later(t: Texture, region: Region) -> Readback
+fn readback_ready(r: Readback) -> bool          // done by the GPU: collect won't wait
+fn readback_size(r: Readback) -> i64
+fn collect<T>(r: Readback, out: T[>..]&) -> bool   // appends as T, and releases r
+fn collect_into(r: Readback, out: u8[:]) -> bool   // exactly readback_size bytes
+fn release(r: Readback)                         // without collecting
+```
+
+A read back made with `read_buffer_later` or `read_texture_later` waits for
+nothing: its copy happens between passes like any other, and the program
+collects the result once the GPU has done it, so reading results back each
+frame doesn't hold the CPU until the GPU catches up. Work goes to the GPU at
+`frame()`, `flush()` and the read backs that wait, so a read back made in a
+frame is ready after the next `frame()` at the earliest. `readback_ready`
+never waits; it is also true once a copy has failed, which `collect` then
+returns false for. `collect` of one not ready waits for it.
+
+```goose
+pending.push(gfx::read_buffer_later(counters, 0, 256));   // this frame's
+while next < pending.len && gfx::readback_ready(pending[next]) {
+    gfx::collect(pending[next], totals);                    // earlier frames'
+    next++;
+}
+```
 
 ### Textures and samplers
 
@@ -1737,10 +2204,13 @@ fn update_texture(t: Texture, data: const u8[:]) -> bool     // and (t, region, 
 fn read_texture<T>(t: Texture, out: T[>..]&) -> bool         // appends mip 0 as T: u8, float4, ...
 fn read_texture(t: Texture, region: Region, out: u8[:]) -> bool
 fn read_pixels(t: Texture) -> u8[>..]                        // mip 0's bytes, top row first
+fn copy_texture(src: Texture, from: Region, dst: Texture, to: Region) -> bool   // on the GPU
+fn copy_texture(src: Texture, dst: Texture) -> bool          // the whole of mip 0 of layer 0
 fn save_png(t: Texture, path: const u8[:]) -> bool           // RGBA8 or BGRA8
 fn screenshot(path: const u8[:]) -> bool                     // the screen, as shown
 fn generate_mips(t: Texture)
 fn texture_info(t: Texture) -> TextureDesc
+fn format_supported(format: i32, usage: i32) -> bool
 fn release(t: Texture)
 
 struct Sampler { id: u32 }
@@ -1759,8 +2229,20 @@ Kinds `TEXTURE_2D`, `TEXTURE_2D_ARRAY`, `TEXTURE_3D`, `TEXTURE_CUBE` (faces
 `RGBA8`, `BGRA8`, `RGBA8_SRGB`, `R8`, `RG8`, `RGBA16F`, `RGBA32F`, `R16F`,
 `RG16F`, `R32F`, `RG32F`, `R32UI`, `RGBA8UI`, `RGB10A2`, `RG11B10F`, and
 `DEPTH16`, `DEPTH24`, `DEPTH32F`, `DEPTH24_STENCIL8`, `DEPTH` (32-bit float
-where it can also be sampled). Filters `NEAREST`, `LINEAR`; wraps `REPEAT`,
-`MIRROR`, `CLAMP`; compares `COMPARE_LESS` and the like.
+where it can also be sampled), and the block-compressed `BC1`, `BC3`, `BC7`,
+`ASTC_4x4`, `ASTC_5x5`, `ASTC_6x6`, `ASTC_8x8`: `SAMPLED` only, updated a
+whole mip at a time (region `w` 0, data in whole blocks), and not read back
+or given `generate_mips`. `format_supported` says whether the device makes a
+texture of a format and usage; ask it before using a compressed format.
+Filters `NEAREST`, `LINEAR`; wraps `REPEAT`, `MIRROR`, `CLAMP`; compares
+`COMPARE_LESS` and the like.
+
+`copy_texture` copies the part of `src` that `from` names (`w` 0: the whole
+mip) into `dst` at the mip, layer and corner `to` names, whose size is 0 or
+`from`'s, on the GPU, between passes, in order with the work around it. The
+two textures have one format and neither is multisampled; a depth or
+compressed texture is copied a whole mip at a time. Within one texture it
+copies between different mips or layers only.
 
 ### Pipelines and drawing
 
@@ -1794,7 +2276,28 @@ fn draw(vertices: i64)                          fn draw_instanced(vertices: i64,
 fn draw_indexed(indices: i64)                   fn draw_indexed_instanced(indices: i64, instances: i64)
 fn draw(vertices, instances, first_vertex, first_instance)
 fn draw_indexed(indices, instances, first_index, vertex_offset, first_instance)
+
+struct DrawCommand { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 }
+struct IndexedDrawCommand { indices: u32, instances: u32, first_index: u32, vertex_offset: i32,
+                            first_instance: u32 }
+fn draw_indirect(b: Buffer, offset: i64, draws: i64)          // draws DrawCommands from b
+fn draw_indexed_indirect(b: Buffer, offset: i64, draws: i64)  // draws IndexedDrawCommands
 ```
+
+The indirect draws take their arguments from a `BUFFER_INDIRECT` buffer:
+`draws` records, one after another from `offset`, a multiple of 4. The
+program writes them (`bytes_of` an array of the structs), or a compute
+shader does in an earlier pass, as a `uint[4]` or a `uint[5]` per record
+whose fourth is an `int`, when the buffer is also `BUFFER_COMPUTE_WRITE`. A
+record of 0 vertices, indices or instances draws nothing, so a list of a
+fixed length can leave records unused: the count of records itself comes
+from the program.
+
+A pass with a `resolve` target resolves its multisampled `color` target into
+it and drops the samples of its multisampled color and depth targets: a later
+pass that loads them rather than clears them is a misuse. A pass that
+doesn't resolve keeps them, so a frame can draw over several passes and
+resolve in the last.
 
 A pipeline is not tied to the formats it draws into; it is made for each
 pass's targets the first time it is bound in one. The vertex shader's inputs
@@ -1825,11 +2328,29 @@ keep `first_instance` at 0 if the shader reads `gl_InstanceIndex`.
 struct ComputePipeline { id: u32 }
 fn compute_pipeline(cs: const u8[:]) -> ComputePipeline
 fn begin_compute(rw_buffers: const Buffer[:]) -> bool     // and (rw_buffers, rw_textures)
+struct TextureView { texture: Texture, mip: i32 = 0, layer: i32 = 0 }
+fn begin_compute(rw_buffers: const Buffer[:], rw_textures: const TextureView[:]) -> bool
 fn bind(p: ComputePipeline)
 fn dispatch(x: i64, y: i64, z: i64)                        // workgroups of the shader's local size
+struct DispatchCommand { x: u32, y: u32, z: u32 }
+fn dispatch_indirect(b: Buffer, offset: i64)               // the group counts read from b
 fn end_compute()
 fn release(p: ComputePipeline)
 ```
+
+`dispatch_indirect` reads its group counts, a `DispatchCommand`, from a
+`BUFFER_INDIRECT` buffer at `offset`, a multiple of 4, so a compute shader
+can size the next pass with no read back: it writes the counts as a
+`uint[3]`, each at most 65535, into a buffer that is also
+`BUFFER_COMPUTE_WRITE`. It must do so in an earlier compute pass. A pass's
+dispatches are not ordered after its own writes, so reading the counts from
+a buffer the same pass writes is a misuse.
+
+A compute pass writes its read-write textures at mip 0 of layer 0, or at the
+mip and layer a `TextureView` names: an array layer, or a cube face (+x, -x,
++y, -y, +z, -z), which the shader sees as an `image2D`. A 3D texture is
+written whole at a mip, with layer 0. A texture the pass writes is read in
+the same pass only if it was created `COMPUTE_READ_WRITE`.
 
 ### Matrices
 
@@ -1867,6 +2388,8 @@ compiler with `-DGOOSE_BUILTIN_LIBS=all` and otherwise built on first use;
 | `playing(voice) -> bool` | Whether the voice is still mixing. Stale/zero handles return false. |
 | `stop(voice)`, `stop_all()` | Stop one or every voice. Completed/stale/zero voices are harmless. |
 | `set_voice(voice, volume, pan, pitch) -> bool` | Change a live voice without restarting. |
+| `voice_position(voice) -> f64` | Seconds into a playing voice's sound; -1 when it is not playing. |
+| `seek(voice, seconds: f64) -> bool` | Move a playing voice to that many seconds into its sound. |
 | `render(out: f32[:]) -> bool` | Offline only: write interleaved stereo output and advance playback. |
 | `error() -> u8[>..]` | Most recent failure; successful calls do not clear it. |
 | `error_into(out: u8[:]) -> i64` | Copy as much error text as fits, returning its full length. |
@@ -1891,8 +2414,12 @@ querying a completed voice is normal; updating it returns false. Offline
 `render` needs an even sample count, allows empty output, and advances exactly
 `out.len / 2` frames. Device mode advances automatically; `playing()` describes
 the mixer, so a little audio already buffered by the device can remain after
-completion or stop. The module has no file decoding, streaming input,
-recording, or effects.
+completion or stop. `voice_position` allows for that buffering: with a device
+it reports what the listener is hearing, smoothed between the device's
+callbacks, so it can keep something in time with a sound. Offline it is the
+mixer's own place. `seek` past the end wraps a looping voice and moves any
+other to its last frame; a negative position fails. The module has no file
+decoding, streaming input, recording, or effects.
 
 ```goose
 import audio;
@@ -1927,7 +2454,7 @@ Like `gfx`, the module is optional: it needs a compiler built with the
 response file). A compiler built without it still typechecks and generates
 C for such a program; only running the program in-process fails.
 Everything is in namespace `physics`; `samples/28_physics_boxes.goose` is a
-complete program, and the package's [docs/physics.md](https://github.com/aardappel/goose_physics/blob/main/docs/physics.md) says how it works.
+complete program, and the package's [docs/physics.md](https://github.com/aardappel/goose_physics/blob/main/docs/physics.md) explains how it works.
 
 The API is Box3D's under Goose names: `b3Body_GetPosition` is
 `position(body)`, `b3CreateRevoluteJoint` is `create_revolute_joint`, a
@@ -1940,16 +2467,15 @@ returns how many there are), and friction and restitution mixing is chosen
 from the `MIX_*` rules. Custom contact filters, pre-solve callbacks, debug
 drawing and the standalone dynamic tree are not included.
 
-Physics runs on the main thread; a `thread_fn` reaching it is a compile
-error. Box3D spreads a step over worker threads of its own, as many as
-`WorldDef.workers` asks for, and the results are the same for any number of
-workers.
+Physics runs on the main thread; calling it from a `thread_fn` is a compile
+error. Box3D spreads a step across its own worker threads (controlled by
+`WorldDef.workers`), producing the same results regardless of worker count.
 
 ### Errors
 
-A call that can fail for reasons outside the program, such as a file that
-is not there or points that make no hull, returns false or a zero handle,
-and `error()` says why. A call that the program should not have made is
+A call that fails for external reasons, such as a missing file or points that
+cannot form a hull, returns `false` or a zero handle, and `error()` returns
+the reason. A call that the program should not have made is
 reported when it happens and skipped, and the program aborts at the next
 `step()`, `destroy(world)` or `check()`. Examples are a destroyed body, a
 revolute function on a prismatic joint, and a height field on a dynamic
@@ -2303,9 +2829,9 @@ combo boxes, contextual menus, tooltips, menus, styles and fonts. Like
 `goose --ui-link msvc|cc` prints, together with gfx's if it renders through
 gfx (`cl app.c @<ui> @<gfx>`). A compiler built without it still
 typechecks and generates C for such a program; only running the program
-in-process fails. Everything is in namespace `ui`;
-`samples/29_ui_todo.goose` is a complete program, and the package's
-[docs/ui.md](https://github.com/aardappel/goose_gfx/blob/main/docs/ui.md) says how it works.
+in-process fails. Everything is in namespace `ui`; `samples/29_ui_todo.goose` is a complete
+program, and the package's
+[docs/ui.md](https://github.com/aardappel/goose_gfx/blob/main/docs/ui.md) explains how it works.
 
 The API is Nuklear's under Goose names: `nk_button_label` is
 `button_label`. In immediate mode, the program declares on each frame which
@@ -2344,9 +2870,8 @@ ui runs on the main thread; a `thread_fn` reaching it is a compile error.
 
 ### Errors
 
-A call that can fail for reasons outside the program, such as a font file
-that is not there or bytes that are not a font, returns false or a zero
-handle, and `error()` says why. A call that the program should not have
+A call that fails for external reasons, such as a missing font file or invalid
+font data, returns `false` or a zero handle, and `error()` returns the reason. A call that the program should not have
 made is printed when it happens and skipped, and the program aborts at the
 next `input_begin`, `convert`, `render`, `destroy(context)` or `check()`.
 Examples are a widget outside a window, a group ended that was never begun,
