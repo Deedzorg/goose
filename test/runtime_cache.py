@@ -58,18 +58,21 @@ def _check_case(exe, compiler, base, debug):
             require(time.monotonic() < deadline, message)
             time.sleep(0.01)
 
-    dry = run("dry", ["--dry-run"])
+    dry = run("dry", ["--dry-run", "-g", "--split", "2"])
     require(dry.returncode == 0 and "goose_runtime" in dry.stdout + dry.stderr,
             dry.stdout + dry.stderr)
-    require(not (home / "build/runtime").exists(), "dry run changed the runtime cache")
+    require(not (home / "build").exists(), "dry run wrote build files")
     # An optimized build asks for the hardening flags, unless --no-harden; a
     # debug build keeps its own. A gcc-style compiler on Windows gets none.
     msvc = compiler.stem == "clang-cl"
     if msvc or os.name != "nt":
         mark = "/guard:cf" if msvc else "-fstack-protector-strong"
+        # Not `dry`, whose -g makes it a debug build.
+        harden = run("harden", ["--dry-run"])
         plain = run("plain", ["--dry-run", "--no-harden"])
+        require(harden.returncode == 0, harden.stdout + harden.stderr)
         require(plain.returncode == 0, plain.stdout + plain.stderr)
-        hardened, unhardened = dry.stdout + dry.stderr, plain.stdout + plain.stderr
+        hardened, unhardened = harden.stdout + harden.stderr, plain.stdout + plain.stderr
         require((mark in hardened) != debug and mark not in unhardened,
                 f"hardening flag {mark}: {hardened}\n--no-harden: {unhardened}")
 

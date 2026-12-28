@@ -95,8 +95,15 @@ struct Parser {
     int tentative = 0;
     struct Tentatively {
         Parser &p;
-        Tentatively(Parser &_p) : p(_p) { p.tentative++; }
-        ~Tentatively() { p.tentative--; }
+        bool prev;
+        Tentatively(Parser &_p) : p(_p), prev(_p.lex.silent) {
+            p.tentative++;
+            p.lex.silent = true;
+        }
+        ~Tentatively() {
+            p.tentative--;
+            p.lex.silent = prev;
+        }
     };
     // The incomplete `.` (Dot::incomplete) the statement being parsed holds,
     // if any: kept as a statement of its own where the rest of the
@@ -108,10 +115,12 @@ struct Parser {
     bool eoferror = false;
 
     Parser(Ast &_ast, string_view filename, const string &source, int _fileidx)
-        : ast(_ast), lex(filename, source.c_str(), _fileidx, source.c_str() + source.size()),
-          fileidx(_fileidx) {}
+        : ast(_ast), lex(filename, source, _fileidx), fileidx(_fileidx) {}
 
-    [[noreturn]] void Error(const string &msg) { lex.Error(msg); }
+    [[noreturn]] void Error(const string &msg) {
+        if (tentative) throw CompileError {};
+        lex.Error(msg);
+    }
 
     // An error the parse goes on past, reported through the program as the
     // driver and the server read them. A parser's error carries its
@@ -158,7 +167,7 @@ struct Parser {
             case T_DEFER: case T_RETURN: case T_BREAK: case T_CONTINUE:
                 return !declaration;
             default:
-                return AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtCoro();
+                return AtFnModifier() || AtPar() || AtReduce();
         }
     }
 
@@ -307,7 +316,27 @@ struct Parser {
     bool AtInline() {
         if (lex.tok != T_IDENT || lex.attr != "inline") return false;
         auto next = lex.PeekTok();
-        return next == T_FN || next == T_RECURSIVE || next == T_THREADFN;
+        return next == T_FN || next == T_RECURSIVE || next == T_THREADFN || next == T_IDENT;
+    }
+
+    // `pure` likewise, directly before `fn`: a declaration start, so that
+    // one on a function with a body is reported for what it is.
+    bool AtPure() {
+        return lex.tok == T_IDENT && lex.attr == "pure" && lex.PeekTok() == T_FN;
+    }
+
+    // `distinct` before a parameter's type (§7.1): a keyword only where a
+    // type follows it, as `linear` is.
+    bool AtDistinct() {
+        if (lex.tok != T_IDENT || lex.attr != "distinct") return false;
+        auto next = lex.PeekTok();
+        return next == T_IDENT || next == T_CONST || next == T_COLONCOLON || IsPrimTypeToken(next);
+    }
+
+    // `par` before `for` or `simd for` (§11.3), a statement start.
+    bool AtPar() {
+        return lex.tok == T_IDENT && lex.attr == "par" &&
+               (lex.PeekTok() == T_FOR || lex.PeekTok() == T_SIMD);
     }
 
     // `checkfree` likewise, before the rest of a declaration's modifiers
@@ -316,7 +345,7 @@ struct Parser {
         if (lex.tok != T_IDENT || lex.attr != "checkfree") return false;
         auto next = lex.PeekTok();
         return next == T_FN || next == T_RECURSIVE || next == T_THREADFN || next == T_SIMD ||
-               next == T_EXTERN || next == T_IDENT;
+               next == T_EXTERN || next == T_EXPORT || next == T_IDENT;
     }
 
     // The tokens after `deprecated` (and its optional message) are a function
@@ -350,13 +379,17 @@ struct Parser {
     bool AtTrusted() {
         if (lex.tok != T_IDENT || lex.attr != "trusted") return false;
         auto next = lex.PeekTok();
-        return next == T_FN || next == T_RECURSIVE || next == T_SIMD || next == T_IDENT ||
-               next == T_EXTERN || next == T_EXPORT;
+        return next == T_FN || next == T_RECURSIVE || next == T_THREADFN || next == T_SIMD ||
+               next == T_EXTERN || next == T_EXPORT || next == T_IDENT;
     }
 
     // `coro` likewise, before `fn` (docs/design/coroutines.md 4.1).
     bool AtCoro() {
         return lex.tok == T_IDENT && lex.attr == "coro" && lex.PeekTok() == T_FN;
+    }
+
+    bool AtFnModifier() {
+        return AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtCoro() || AtPure();
     }
     // Whether the code being parsed is in the body of a `coro fn`, where
     // `yield` begins a yield and is a name nowhere else. A function nested
@@ -382,7 +415,16 @@ struct Parser {
     bool AtLinear() {
         if (lex.tok != T_IDENT || lex.attr != "linear") return false;
         auto next = lex.PeekTok();
-        return next == T_IDENT || next == T_CONST || next == T_COLONCOLON || IsPrimTypeToken(next);
+        return next == T_IDENT || next == T_CONST || next == T_COLONCOLON ||
+               next == T_LPAREN || IsPrimTypeToken(next);
+    }
+
+    // `reduce` is a keyword only directly before `var` (or before `let` or
+    // `const`, which ParseVarDecl then rejects): a name everywhere else.
+    bool AtReduce() {
+        if (lex.tok != T_IDENT || lex.attr != "reduce") return false;
+        auto next = lex.PeekTok();
+        return next == T_VAR || next == T_LET || next == T_CONST;
     }
 
     void Expect(TType t, const char *context) {
@@ -570,6 +612,8 @@ struct Parser {
                         Error("a sourced import names one package: import name from \"source\";");
                     lex.Next();
                     if (lex.tok != T_STRLIT) Error("expected the package's source, a string, after from");
+                    if (lex.sval.empty()) Error("a package source is a path or a git repository");
+                    if (lex.sval.find('\0') != string::npos) Error("NUL character in package source");
                     imp.source = lex.sval;
                     lex.Next();
                 }
@@ -588,7 +632,8 @@ struct Parser {
             ParseStructDecl(true);
             return;
         }
-        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtCoro()) goto fndecl;
+        if (AtFnModifier()) goto fndecl;
+        if (AtReduce()) ParseVarDecl(true);   // Rejected there: a global is never a reduction.
         switch (lex.tok) {
             case T_STRUCT: ParseStructDecl(); return;
             case T_ENUM:   ParseEnumDecl();   return;
@@ -653,17 +698,25 @@ struct Parser {
     }
 
     // `kept`, where given, is moved past each whole parameter (ParseMembers).
-    void ParseGenerics(vector<GenericParam> &generics, Ast::DeclMark *kept = nullptr) {
+    void ParseGenerics(vector<GenericParam> &generics, Ast::DeclMark *kept = nullptr,
+                       bool allow_integer = false) {
         if (lex.tok != T_LT) return;
         Role(R_ANGLE_OPEN);
         lex.Next();
         for (;;) {
             GenericParam g;
+            if (IsNext(T_TI64)) {
+                if (!allow_integer) Error("integer generic parameters are supported only on ordinary functions");
+                g.integer = true;
+            }
             g.line = CurLine();
             g.name = ExpectIdent("generic parameter list");
             for (auto &prev : generics)
                 if (prev.name == g.name) Error(cat("duplicate type parameter name: ", g.name));
-            if (IsNext(T_COLON)) g.bound = ParseType();
+            if (IsNext(T_COLON)) {
+                if (g.integer) Error("an integer generic parameter takes no type bound");
+                g.bound = ParseType();
+            }
             generics.push_back(g);
             KeepMember(kept);
             if (!IsNext(T_COMMA)) break;
@@ -680,9 +733,23 @@ struct Parser {
     void BindGenericNames(size_t firsttype, const vector<GenericParam> &generics) {
         for (auto i = firsttype; i < ast.alltypes.size(); i++) {
             auto t = ast.alltypes[i];
+            if (t->kind == TY_ARRAY && t->arr->sizeexpr) {
+                if (auto id = Is<Ident>(t->arr->sizeexpr); id && !id->extentmatched) {
+                    for (auto &g : generics) if (id->name == g.name) {
+                        id->extentmatched = true;
+                        id->generic_extent = g.integer;
+                        if (g.integer) t->arr->sizeparam = g.name;
+                        break;
+                    }
+                }
+            }
             if (t->kind != TY_UNRESOLVED) continue;
             for (auto &g : generics)
-                if (t->named->name == g.name) { t->kind = TY_GENERIC; break; }
+                if (t->named->name == g.name) {
+                    t->kind = TY_GENERIC;
+                    t->named->integerparam = g.integer;
+                    break;
+                }
         }
     }
 
@@ -726,6 +793,8 @@ struct Parser {
             if (IsNext(T_PAD)) {
                 f.ispad = true;
                 if (lex.tok == T_INTLIT) {
+                    if (lex.iuns || lex.ival > MAX_VALUE_SIZE)
+                        Error("padding exceeds the 2^48 byte limit (§10.4)");
                     f.padsize = lex.ival;
                     lex.Next();
                 }
@@ -820,6 +889,7 @@ struct Parser {
         Expect(T_LCURLY, "extern block");
         auto broken = false;
         while (lex.DepthBefore() > depth && lex.tok != T_RCURLY && lex.tok != T_EOF) {
+            curns = filens;
             ExternPrefix pre { CurLine(), lex.doc, "", lib };
             auto memberp = lex.attr.data();
             ParseMembers(broken, depth, startp, [&](Ast::DeclMark &kept) {
@@ -831,8 +901,12 @@ struct Parser {
             // `extern` of its own, say): past it, or the error repeats.
             if (lex.attr.data() == memberp) NextSkipping();
         }
-        // Unless the skip of a lost member consumed the block's `}`.
-        if (lex.DepthBefore() > depth) Expect(T_RCURLY, "extern block");
+        // The completed members already stand in the namespace. Keep them
+        // through a missing closing brace or a lexer error just past it.
+        if (lex.DepthBefore() > depth)
+            ParseMembers(broken, depth, startp, [&](Ast::DeclMark &) {
+                Expect(T_RCURLY, "extern block");
+            });
     }
 
     FnDecl *ParseFnDecl(bool nested, const ExternPrefix *pre = nullptr) {
@@ -867,17 +941,19 @@ struct Parser {
             }
         }
         auto checkfree = false;
-        if (AtCheckfree()) {
-            checkfree = true;
-            lex.Next();
-        }
-        auto trusted = [&]() {
-            if (!AtTrusted()) return;
-            if (sf->trusted) Error("trusted repeated in a function declaration");
-            sf->trusted = true;
-            lex.Next();
+        auto quals = [&]() {
+            while (AtCheckfree() || AtTrusted()) {
+                if (AtCheckfree()) {
+                    if (checkfree) Error("checkfree repeated in a function declaration");
+                    checkfree = true;
+                } else {
+                    if (sf->trusted) Error("trusted repeated in a function declaration");
+                    sf->trusted = true;
+                }
+                lex.Next();
+            }
         };
-        trusted();
+        quals();
         if (lex.tok == T_EXPORT) {
             if (sf->isextern) Error("export fn cannot be extern");
             sf->isexport = true;
@@ -904,11 +980,7 @@ struct Parser {
                 lex.Next();
             }
         }
-        trusted();
-        if (!checkfree && AtCheckfree()) {
-            checkfree = true;
-            lex.Next();
-        }
+        quals();
         if (checkfree && sf->isextern)
             Error("extern fn cannot be checkfree: it has no body to check");
         if (sf->trusted && sf->isextern)
@@ -940,6 +1012,15 @@ struct Parser {
             if (sf->trusted) Error("coro fn cannot be trusted");
             if (nested) Error("coro fn must be declared at top level");
             sf->iscoro = true;
+            lex.Next();
+        }
+        // Contextual: `pure` is a name anywhere but directly before an
+        // extern's `fn`.
+        if (lex.tok == T_IDENT && lex.attr == "pure" && lex.PeekTok() == T_FN) {
+            if (!sf->isextern)
+                Error("pure is for extern fn declarations: a Goose function's effects are "
+                      "inferred from its body (§7.10)");
+            sf->ispure = true;
             lex.Next();
         }
         if (lex.tok == T_THREADFN) {
@@ -974,7 +1055,8 @@ struct Parser {
         // function stands, with no body (SFunction::brokensig). A nested one
         // is lost with the statement it is, as the block recovers.
         auto header = [&](Ast::DeclMark *kept) {
-            ParseGenerics(sf->generics, kept);
+            ParseGenerics(sf->generics, kept,
+                          !sf->iscoro && !sf->isextern && !sf->isexport && !sf->isthread);
             if (lex.tok == T_LPAREN) Role(R_LIST);
             Expect(T_LPAREN, "function declaration");
             while (lex.tok != T_RPAREN) {
@@ -982,9 +1064,16 @@ struct Parser {
                 p.isvar = IsNext(T_VAR);
                 p.line = CurLine();
                 p.name = ExpectIdent("parameter list");
+                for (auto &g : sf->generics)
+                    if (g.integer && g.name == p.name)
+                        Error(cat("parameter ", p.name, " shadows an integer generic parameter"));
                 for (auto &prev : sf->params)
                     if (prev.name == p.name) Error(cat("duplicate parameter name: ", p.name));
-                if (IsNext(T_COLON)) p.type = ParseType();
+                if (IsNext(T_COLON)) {
+                    p.isdistinct = AtDistinct();
+                    if (p.isdistinct) lex.Next();
+                    p.type = ParseType();
+                }
                 if (sf->iscoro && !p.type)
                     Error(cat("coro fn parameter ", p.name, " needs a type: the parameters are "
                               "the fields of the coroutine's frame"));
@@ -1033,6 +1122,10 @@ struct Parser {
                 if (lex.tok == T_IDENT && lex.attr == "yield")
                     Error("a coro fn's yield type is written before its resume type");
             }
+            if (AtRequires()) {
+                ParseRequires(sf);
+                KeepMember(kept);
+            }
             if (sf->isextern) {
                 // The symbol where a body would go: `fn delay(ms: u32) = "SDL_Delay";`.
                 if (IsNext(T_ASSIGN)) {
@@ -1079,6 +1172,7 @@ struct Parser {
                 ~FnScope() { p.curfn = saved; }
             } fs(*this, sf);
             sf->body = ParseBlockExpr("function body");
+            if (sf->clause) RequireAtEntry(sf);
         }
         sf->end = PrevEnd();
         if (sf->iscoro && !sf->brokensig) DeclareFrame(sf);
@@ -1089,6 +1183,46 @@ struct Parser {
         if (!nested && !(sf->name == "main" && fileidx != 0))
             ast.NS(sf->ns).functionmap[sf->name].push_back(sf);
         return Finish(New<FnDecl>(line, sf));
+    }
+
+    // `requires cond` after a declaration's results (§7.17). A name anywhere
+    // else.
+    bool AtRequires() { return lex.tok == T_IDENT && lex.attr == "requires"; }
+    void ParseRequires(SFunction *sf) {
+        if (sf->isextern)
+            Error("extern fn cannot have a requires clause: it has no body to check it in (§7.17)");
+        if (sf->iscoro)
+            Error("coro fn cannot have a requires clause: no call runs its body (§7.17)");
+        Role(R_UNARY);
+        lex.Next();
+        if (lex.tok == T_LCURLY) Error("requires is followed by the condition every call meets (§7.17)");
+        // The body's `{` follows the clause, as it does an if's condition.
+        auto sub = Sub(true);
+        sf->clause = ParseExpr();
+        if (AtRequires())
+            Error("a function has one requires clause: join its conditions with && (§7.17)");
+        if (lex.tok == T_ASSIGN) Error("a requires clause compares with ==, not = (§7.17)");
+        if (lex.tok == T_ARROW) Error("a requires clause follows the function's results (§7.17)");
+    }
+
+    // The asserts that check sf's clause, ahead of its body's first statement.
+    void RequireAtEntry(SFunction *sf) {
+        vector<Node *> checks;
+        function<void(Node *)> conjunct = [&](Node *cond) {
+            if (auto b = Is<Binary>(cond); b && b->op == T_ANDAND) {
+                conjunct(b->left);
+                conjunct(b->right);
+                return;
+            }
+            auto c = New<Call>(cond->line, New<Ident>(cond->line, "::assert", curns));
+            c->args.push_back(cond);
+            c->req = ast.NewRequirement({ sf, cond });
+            checks.push_back(Finish(c, cond->end));
+        };
+        conjunct(sf->clause);
+        auto &stmts = sf->body->stmts;
+        stmts.insert(stmts.begin(), checks.begin(), checks.end());
+        if (sf->body->brokenat >= 0) sf->body->brokenat += (int)checks.size();
     }
 
     // What a `coro fn` declares beside the function (coroutines.md 4.1):
@@ -1204,13 +1338,21 @@ struct Parser {
                 reusable = RU_SLICES;
             }
         }
+        auto isreduce = AtReduce();
+        if (isreduce) lex.Next();
         bool isvar, isconst = false;
         if (IsNext(T_VAR)) isvar = true;
         else if (IsNext(T_LET)) isvar = false;
         else if (IsNext(T_CONST)) { isvar = false; isconst = true; }
         else { Error("let, var or const expected"); }
+        if (isreduce && !isvar)
+            Error("reduce marks a var, which the iterations of a par for or simd for accumulate "
+                  "(§11.3): a let or const is never written");
+        if (isreduce && isglobal)
+            Error("reduce marks a function's local var (§11.3): a global is never a reduction");
         auto vd = New<VarDecl>(line, isvar);
         vd->isconst = isconst;
+        vd->isreduce = isreduce;
         vd->reusable = reusable;
         vd->isglobal = isglobal;
         vd->doc = doc;
@@ -1394,15 +1536,18 @@ struct Parser {
             lex.Next();
             auto upto = lex.tok == T_IDENT && lex.attr == "upto";
             if (t->kind == TY_INT && !forbindtype && (lex.tok == T_IN || upto)) {
-                // `u32 in a` / `u32 upto a` (docs/design/index_types.md).
+                // `u32 in a` / `u32 in? a` / `u32 upto a` (docs/design/index_types.md).
                 if (!IsUnsigned(t->intstorage))
                     Error(cat("an index type is unsigned (u8, u16, u32 or u64), not ",
                               IntStorageName(t->intstorage)));
                 lex.Next();
+                auto opt = !upto && lex.tok == T_QUESTION;
+                if (opt) lex.Next();
                 auto it = ast.NewType(TY_INT, line);
                 it->intstorage = t->intstorage;
                 it->ix = ast.NewDetail<TypeIndex>();
                 it->ix->upto = upto;
+                it->ix->opt = opt;
                 it->ix->line = CurLine();
                 it->ix->name = ParseStorageName(upto ? "bound type" : "index type");
                 it->ix->ns = curns;
@@ -1411,8 +1556,9 @@ struct Parser {
                 if (lex.tok == T_LBRACKET || lex.tok == T_BITAND || lex.tok == T_QUESTION ||
                     lex.tok == T_DOTDOT || lex.tok == T_DOT)
                     Error(cat("an index type takes no postfix: parenthesize it, as in (",
-                              IntStorageName(it->intstorage), upto ? " upto " : " in ",
-                              it->ix->name, ")", TokStr()));
+                              IntStorageName(it->intstorage),
+                              upto ? " upto " : opt ? " in? " : " in ", it->ix->name, ")",
+                              TokStr()));
                 return it;
             }
             return t;
@@ -1551,6 +1697,24 @@ struct Parser {
     Node *ParseExpr() {
         auto line = CurLine();
         if (AtYield()) return ParseYield();
+        // `par for`, `simd for`, `par simd for` (§11.3); `par` is a name
+        // anywhere else.
+        auto par = 0;
+        if (lex.tok == T_IDENT && lex.attr == "par" &&
+            (lex.PeekTok() == T_FOR || lex.PeekTok() == T_SIMD)) {
+            lex.Next();
+            par |= PF_PAR;
+        }
+        if (lex.tok == T_SIMD && (par || lex.PeekTok() == T_FOR)) {
+            lex.Next();
+            par |= PF_SIMD;
+            if (lex.tok != T_FOR) Error("simd before a loop starts a `simd for`: for expected");
+        }
+        if (par) {
+            auto e = ParseFor(par);
+            if (stmt_level) stmt_ended = true;
+            return e;
+        }
         switch (lex.tok) {
             case T_IF: {
                 auto e = ParseIf();
@@ -1648,7 +1812,7 @@ struct Parser {
         return Finish(New<IfExpr>(line, cond, thenb, elseb));
     }
 
-    Node *ParseFor() {
+    Node *ParseFor(int par = 0) {
         auto line = CurLine();
         lex.Next();
         if (lex.tok == T_BITAND) Role(R_UNARY);
@@ -1679,6 +1843,7 @@ struct Parser {
         auto f = New<ForLoop>(line, byref, var, idxvar, iter, ParseBlockExpr("for body"));
         f->vartype = vartype;
         f->idxtype = idxtype;
+        f->par = par;
         return Finish(f);
     }
 
@@ -1699,7 +1864,7 @@ struct Parser {
     // `const if` whose fragments are arms, separated by commas, a last comma
     // optional.
     void ParseArms(vector<MatchArm> &arms) {
-        auto sub = Sub(no_struct_lit);
+        auto sub = Sub();
         YieldValue yv(*this, false);
         while (lex.tok != T_RCURLY) {
             MatchArm arm;
@@ -2088,6 +2253,9 @@ struct Parser {
         Tentatively t(*this);
         Role(R_ANGLE_OPEN);
         lex.Next();  // The '<'.
+        if (lex.tok != T_IDENT && lex.tok != T_COLONCOLON && lex.tok != T_CONST &&
+            lex.tok != T_FN && lex.tok != T_LPAREN && !IsPrimTypeToken(lex.tok))
+            return backtrack();
         try {
             for (;;) {
                 tyargs.push_back(ParseType());
@@ -2242,7 +2410,7 @@ struct Parser {
         ahead.Next();
         if (ahead.attr != "assert") return false;
         auto after = ahead.PeekTok();
-        return after != T_ASSIGN && after != T_COLON;
+        return after != T_ASSIGN && after != T_DOTASSIGN && after != T_COLON && after != T_COMMA;
     }
 
     // `const assert c, "message";` (const_for.md §11.7): c is a condition as
@@ -2363,6 +2531,7 @@ struct Parser {
             // Tentative `params =>` prefix; else the body starts right away
             // with an implicit `it` parameter.
             auto save = lex;
+            auto mark = ast.Mark();
             auto rolemark = RoleMark();
             vector<Param> params;
             auto ok = true;
@@ -2388,11 +2557,15 @@ struct Parser {
                 if (!ok || !IsNext(T_FATARROW)) ok = false;
             } catch (CompileError &) { ok = false; }
             if (ok) {
-                if (dup) dup->Error(cat("duplicate parameter name: ", dup->attr));
+                if (dup) {
+                    dup->silent = lex.silent;
+                    dup->Error(cat("duplicate parameter name: ", dup->attr));
+                }
                 fv->params = std::move(params);
                 fv->explicit_params = true;
             } else {
                 lex = save;
+                ast.DropSince(mark);
                 DropRoles(rolemark);
             }
         }
@@ -2454,8 +2627,14 @@ struct Parser {
     // One statement of b, or its tail; returns false once the block has
     // ended (its `}` consumed, by a guard's rest of the block included).
     bool ParseStatement(Block *b) {
-        if (AtInline() || AtCheckfree() || AtDeprecated() || AtTrusted() || AtCoro())
+        if (AtFnModifier())
             goto nestedfndecl;
+        if (AtReduce()) {
+            auto vd = ParseVarDecl(false);
+            Expect(T_SEMI, "variable declaration");
+            b->stmts.push_back(vd);
+            return true;
+        }
         switch (lex.tok) {
             case T_LET: case T_VAR: case T_CONST: case T_REUSABLE: {
                 if (lex.tok == T_CONST && lex.PeekTok() == T_FOR) {
@@ -2475,8 +2654,11 @@ struct Parser {
                 b->stmts.push_back(vd);
                 return true;
             }
+            case T_SIMD:
+                if (lex.PeekTok() == T_FOR) break;   // A `simd for` loop (§11.3).
+                [[fallthrough]];
             case T_RECURSIVE: case T_FN: case T_THREADFN: case T_EXTERN: case T_EXPORT:
-            case T_SIMD: nestedfndecl:
+            nestedfndecl:
                 b->stmts.push_back(ParseFnDecl(true));
                 return true;
             case T_GUARD:
@@ -2562,7 +2744,7 @@ struct Parser {
                 case T_SIMD:
                     Error(cat("defer takes a statement or a block, not `", TokStr(), "`"));
                 default:
-                    if (AtDeprecated())
+                    if (AtFnModifier())
                         Error(cat("defer takes a statement or a block, not `", TokStr(), "`"));
                     break;
             }
