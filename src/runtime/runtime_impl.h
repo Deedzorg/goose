@@ -27,8 +27,11 @@ static const char *gs_errmsgs[] = {
     "slice not within this array",
     "slice pool span tree is corrupt",
     "resume of a coroutine that has finished",
-    "resume of a coroutine that is running, or whose frame is corrupt",
+    "resume of a corrupt coroutine frame",
     "a coroutine was resumed with an answer its yield does not accept",
+    "chunk index out of range",
+    "chunk_at bounds are not non-decreasing within the array",
+    "requires clause not met",
 };
 
 /* Ends the process with `code`, its streams flushed: exit() and every
@@ -39,6 +42,8 @@ static const char *gs_errmsgs[] = {
    runs inside the compiler, where exit() on the main thread returns to it
    instead. */
 static GS_NORETURN void gs_end(int code);
+static GS_NORETURN void gs_end_fail(void);
+static int gs_abort_on_fail = 0;
 
 #include <setjmp.h>
 #include <stdarg.h>
@@ -54,7 +59,7 @@ static GS_NORETURN void gs_end(int code);
 
 GS_API GS_NORETURN void gs_panic(const char *msg) {
     fprintf(stderr, "goose runtime error: %s\n", msg);
-    gs_end(1);
+    gs_end_fail();
 }
 
 /* Where an abort in a contained worker returns to (gs_run_contained), and
@@ -85,7 +90,7 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
         fwrite(msg, 1, (size_t)len, stderr);
         if (file) fprintf(stderr, " (%s:%d)\n", file, line);
         else fputc('\n', stderr);
-        gs_end(1);
+        gs_end_fail();
     }
     memcpy(text, lead, (size_t)pre);
     if (len) memcpy(text + pre, msg, (size_t)len);
@@ -102,7 +107,7 @@ static GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, 
 #ifdef GS_HOSTED_JIT
     gs_jit_trace();
 #endif
-    gs_end(1);
+    gs_end_fail();
 }
 
 /* gs_fail with the message printf formats. */
@@ -130,6 +135,32 @@ GS_API GS_NORETURN void gs_exit(int64_t code) {
 
 GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line) {
     gs_failf(file, line, "index %lld out of bounds (length %lld)", (long long)i, (long long)n);
+}
+
+GS_API void gs_chunk(int64_t len, int64_t k, int64_t n, int64_t *lo, int64_t *hi,
+                     const char *file, int line) {
+    if (n <= 0 || k < 0 || k >= n) gs_abort(GS_E_CHUNK, file, line);
+    /* Run k starts after k runs of base elements and the first min(k, rem)
+       of the longer ones; no product of len and k, which could overflow. */
+    int64_t base = len / n, rem = len % n;
+    *lo = k * base + (k < rem ? k : rem);
+    *hi = *lo + base + (k < rem ? 1 : 0);
+}
+
+GS_API void gs_chunk_bounds(int64_t len, const gs_i64 *bounds, int64_t nbounds,
+                            const char *file, int line) {
+    if (nbounds < 2) return;  /* No valid k: the call itself checks that. */
+    if (bounds[0] < 0 || bounds[nbounds - 1] > len) gs_abort(GS_E_CHUNKBOUNDS, file, line);
+    for (int64_t i = 1; i < nbounds; i++)
+        if (bounds[i] < bounds[i - 1]) gs_abort(GS_E_CHUNKBOUNDS, file, line);
+}
+
+GS_API void gs_chunk_at(int64_t len, const gs_i64 *bounds, int64_t nbounds, int64_t k,
+                        int checked, int64_t *lo, int64_t *hi, const char *file, int line) {
+    if (k < 0 || k >= nbounds - 1) gs_abort(GS_E_CHUNK, file, line);
+    if (!checked) gs_chunk_bounds(len, bounds, nbounds, file, line);
+    *lo = bounds[k];
+    *hi = bounds[k + 1];
 }
 
 GS_API GS_NORETURN void gs_divfail(const char *file, int line) {
@@ -285,7 +316,7 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
         if ((uintptr_t)at - (uintptr_t)r->base < r->size) {
             char msg[GS_OVERFLOW_TEXT];
             fwrite(msg, 1, gs_overflow_text(msg, r), stderr);
-            gs_end(1);
+            gs_end_fail();
         }
     }
     gs_panic("data stack overflow");
@@ -342,6 +373,7 @@ static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
         static const char msg[] = "goose runtime error: native call stack overflow\n";
         DWORD written;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, sizeof(msg) - 1, &written, NULL);
+        if (gs_abort_on_fail) return EXCEPTION_CONTINUE_SEARCH;
         ExitProcess(1);
     }
     if (code != STATUS_ACCESS_VIOLATION)
@@ -372,12 +404,14 @@ static LONG WINAPI gs_fault_filter(EXCEPTION_POINTERS *ep) {
                 DWORD written;
                 WriteFile(GetStdHandle(STD_ERROR_HANDLE), nomem, sizeof(nomem) - 1, &written,
                           NULL);
+                if (gs_abort_on_fail) return EXCEPTION_CONTINUE_SEARCH;
                 ExitProcess(1);
             }
             char msg[GS_OVERFLOW_TEXT];
             DWORD written;
             WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)gs_overflow_text(msg, r),
                       &written, NULL);
+            if (gs_abort_on_fail) return EXCEPTION_CONTINUE_SEARCH;
             ExitProcess(1);
         }
     }
@@ -488,6 +522,7 @@ static void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
             char msg[GS_OVERFLOW_TEXT];
             ssize_t w = write(2, msg, gs_overflow_text(msg, r));
             (void)w;
+            if (gs_abort_on_fail) abort();
             _exit(1);
         }
     }
@@ -495,6 +530,7 @@ static void gs_fault_handler(int sig, siginfo_t *info, void *ctx) {
         static const char msg[] = "goose runtime error: native call stack overflow\n";
         ssize_t w = write(2, msg, sizeof(msg) - 1);
         (void)w;
+        if (gs_abort_on_fail) abort();
         _exit(1);
     }
     /* Not ours: the access faults again under what handled it before, the
@@ -647,21 +683,32 @@ static GS_NORETURN void gs_end(int code) {
 #endif
 }
 
+/* gs_end(1) for a runtime error, by abort() under GS_ABORT_ON_FAIL. */
+static GS_NORETURN void gs_end_fail(void) {
+    if (gs_abort_on_fail) {
+        if (!gs_end_first()) gs_park();
+        fflush(NULL);
+        abort();
+    }
+    gs_end(1);
+}
+
 /* The smallest a region gets before a refusal is fatal. */
 #define GS_REGION_MIN (1u << 20)
+
+static size_t gs_region_limit(size_t cap);  /* runtime_threads.h */
 
 /* A region of the size new ones currently get. Where the platform refuses
    one, every region from then on is half as large, in whole pages, down to
    GS_REGION_MIN: a smaller region is always safe, since the checks the
    compiler leaves out assume no more than GS_STACK_RESERVE bytes in a
    stack, and the guard gap behind a smaller one aborts growth that much
-   sooner. Workers racing through a refusal may each halve the size once
-   more than needed, or restore a larger one for a moment; it only ever
-   settles downward. */
+   sooner. A worker retrying a reservation observes any smaller limit
+   another worker has found in the meantime. */
 GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     if (gs_nregions >= gs_regions_cap)
         gs_panic("too many data stack regions");
-    size_t usable = gs_region_usable;
+    size_t usable = gs_region_limit(gs_region_reserve);
     uint8_t *p;
     for (;;) {
         p = gs_os_reserve(usable, usable + gs_region_gap);
@@ -669,7 +716,7 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
         if (usable <= GS_REGION_MIN) gs_panic("cannot reserve data stack address space");
         usable /= 2;
         usable -= usable % gs_region_page;
-        gs_region_usable = usable;
+        usable = gs_region_limit(usable);
     }
     long i = gs_nregions;
     gs_regions[i].base = p;
@@ -1510,7 +1557,7 @@ static GS_AVX2 GS_INLINE __m256i gs_bsm32_test(const gs_bsm32 *m, int k, __m256i
 
 static GS_AVX2 GS_INLINE __m256i gs_bsm32_tables(const gs_bsm32 *m, __m256i x) {
     __m256i lo = _mm256_shuffle_epi8(m->a, x);
-    __m256i hi = _mm256_shuffle_epi8(m->b, _mm256_xor_si256(x, _mm256_set1_epi8((char)0x80)));
+    __m256i hi = _mm256_shuffle_epi8(m->b, _mm256_xor_si256(x, _mm256_set1_epi8(-128)));
     __m256i bit =
         _mm256_shuffle_epi8(m->c, _mm256_and_si256(_mm256_srli_epi16(x, 4), _mm256_set1_epi8(7)));
     return _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_or_si256(lo, hi), bit), bit);
@@ -2004,12 +2051,18 @@ GS_API void gs_raise_main_stack(void) {
 }
 
 GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
-                        uint64_t budget, int64_t mainregions, int64_t workerregions) {
+                        uint64_t budget, int64_t mainregions, int64_t workerregions,
+                        int abort_on_fail) {
     /* A host's goose_init of a second program (an image it reloaded, say)
        over the regions of the first, which share this runtime: starting
        would forget them rather than release them. */
     if (gs_regions)
         gs_panic("a program is already started in this process: call its goose_exit first");
+#ifdef GS_HOSTED_JIT
+    (void)abort_on_fail;   /* The process is the compiler's. */
+#else
+    gs_abort_on_fail = abort_on_fail;
+#endif
     gs_argc = argc;
     gs_argv = argv;
     /* A region's usable part is whole pages: the guard gap behind it has to
@@ -2034,6 +2087,8 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
         int64_t spare = total > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)total;
         spare -= mainregions;
         gs_thread_cap = spare > workerregions ? spare / workerregions : 1;
+    } else {
+        gs_thread_cap = INT64_MAX;
     }
     // Unbuffered stdout: output is never lost to an abort or a killed run,
     // and interleaves correctly with stderr diagnostics. Revisit if print
@@ -2070,6 +2125,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
 static void gs_rt_release(void) {
     gs_release_regions();
     gs_fault_uninstall();
+    gs_abort_on_fail = 0;
     gs_argc = 0;
     gs_argv = NULL;
 }
