@@ -96,6 +96,10 @@ struct Diagnostic {
     struct Related { DiagLoc where; string message; };
     vector<Related> related;
     string text;                // As the terminal shows it.
+    // The declaration to change for what the error refuses to be allowed,
+    // which an editor offers to do: the name, a view into its source, of a
+    // `let` to make a `var`, or of a by-value binder to put an `&` before.
+    struct Fix { string_view name; bool byref = false; } fix;
 };
 
 // The text the terminal shows for d: `file:line: error: message` (the message
@@ -116,7 +120,8 @@ inline string RenderDiagnostic(const Diagnostic &d, string_view filename, string
         if (ln == w.line) {
             auto end = p;
             while (end < e && *end != '\n' && *end != '\r') end++;
-            Append(s, "\n", string_view(p, (size_t)(end - p)));
+            s += '\n';
+            for (auto q = p; q < end; q++) s += *q ? *q : ' ';
             if (w.col > 0 && w.col - 1 <= end - p) {
                 s += '\n';
                 for (auto q = p; q < p + w.col - 1; q++) s += *q == '\t' ? '\t' : ' ';

@@ -214,7 +214,12 @@ module.exports = grammar({
       ';',
     ),
 
-    type_parameters: $ => seq('<', commaSep1($.type_parameter), '>'),
+    type_parameters: $ => seq('<', commaSep1(choice($.type_parameter, $.integer_parameter)), '>'),
+
+    integer_parameter: $ => seq(
+      field('type', alias('i64', $.primitive_type)),
+      field('name', $.identifier),
+    ),
 
     type_parameter: $ => seq(
       field('name', $.identifier),
@@ -231,6 +236,8 @@ module.exports = grammar({
       // A coroutine's: what it yields, and what a resume passes it.
       optional(seq('yield', field('yields', $._type))),
       optional(seq('resume', field('resumes', $._type))),
+      // What every call must establish.
+      optional(seq('requires', field('requires', $._expression))),
       // An extern's C symbol goes where its body would.
       choice(field('body', $.block), seq(optional($._symbol), ';')),
     ),
@@ -246,6 +253,7 @@ module.exports = grammar({
     ),
 
     extern_member: $ => seq(
+      optional('pure'),
       'fn',
       field('name', $._qualified_name),
       optional(field('type_parameters', $.type_parameters)),
@@ -268,6 +276,7 @@ module.exports = grammar({
       'recursive',
       'coro',
       seq('deprecated', optional($.string_literal)),
+      'pure',
       seq('export', optional($.string_literal)),
       seq('extern', optional($.string_literal)),
     ),
@@ -277,14 +286,17 @@ module.exports = grammar({
     parameter: $ => seq(
       optional('var'),
       field('name', $.identifier),
-      optional(seq(':', field('type', $._type))),
+      // `distinct` before the type: no other parameter of a call views
+      // the same storage.
+      optional(seq(':', optional('distinct'), field('type', $._type))),
       optional(seq('=', field('default', $._expression))),
     ),
 
     // Globals and locals; `.=` binds a reference.
     variable_declaration: $ => seq(
       optional(seq('reusable', optional(seq('[', ']')))),
-      choice('let', 'var', 'const'),
+      // `reduce` is a name elsewhere, so it is the identifier before `var`.
+      choice('let', seq(optional(alias($.identifier, 'reduce')), 'var'), 'const'),
       // `assert` is a keyword after `const` (const_assert_statement), and
       // still a name a declaration there can give.
       sep1(field('name', choice($._qualified_name, alias('assert', $.identifier))), ','),
@@ -386,11 +398,11 @@ module.exports = grammar({
       field('variant', $.identifier),
     )),
 
-    // `u32 in nodes` / `u32 upto nodes`: takes no postfix.
+    // `u32 in nodes` / `u32 in? nodes` / `u32 upto nodes`: takes no postfix.
     index_type: $ => seq(
       optional('const'),
       alias(choice(...UNSIGNED_TYPES), $.primitive_type),
-      choice('in', 'upto'),
+      choice(seq('in', optional('?')), 'upto'),
       field('domain', $.storage_name),
     ),
 
@@ -819,6 +831,9 @@ module.exports = grammar({
     loop_expression: $ => seq('loop', field('body', $.block)),
 
     for_expression: $ => seq(
+      // `par` is a name elsewhere, so it is the identifier before `simd` or `for`.
+      optional(alias($.identifier, 'par')),
+      optional('simd'),
       'for',
       optional('&'),
       field('name', $.identifier),
