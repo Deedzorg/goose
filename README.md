@@ -403,8 +403,9 @@ variant they contain. Every index is bounds-checked, and the compiler removes
 checks it can prove unnecessary. Adding an `assert` on a slice length is often
 enough for the compiler to remove the remaining checks in a loop so it can
 vectorize. Run with `--bce-lines` to see which checks remain. Mark a function
-`checkfree fn` to make any remaining bounds check a compile error, or use index
-types to preserve validation done while building a graph.
+`checkfree fn` to make any remaining bounds check a compile error, state what
+its callers must establish with `requires i < xs.len` after its results, or use
+index types to preserve validation done while building a graph.
 Benchmark measurements use whole-process wall-clock time, including teardown.
 
 | Geometric mean over 16 benchmarks | vs idiomatic C++ | vs hand-optimized C++ | vs best safe Rust |
@@ -598,7 +599,7 @@ has the configuration for Neovim, Helix and Emacs.
   order, from a language tour and JSON parser to a threaded Mandelbrot, a
   pool-based file tree, a GPU spinning cube, a 3D physics stress test, and a
   Nuklear to-do app.
-* [Standard library](docs/stdlib.md): fourteen modules, all written in readable
+* [Standard library](docs/stdlib.md): twenty-one modules, all written in readable
   Goose under `stdlib/`. They include `gfx` for graphics on SDL3's GPU API ([how
   it is built](https://github.com/aardappel/goose_gfx/blob/main/docs/gfx.md))
   and `physics` for rigid body physics on Box3D ([how it is

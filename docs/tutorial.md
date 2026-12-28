@@ -1440,6 +1440,17 @@ A worker that increments a global increments *its own copy*, and `main`'s
 copy is unchanged. Goose managed data structures never share memory between
 threads. This model needs no locks, atomics or memory ordering in Goose code.
 
+Inside one program there is also `par for`, which runs the iterations of one
+loop on a pool of threads over the program's own memory, each iteration
+writing only what it owns (an element, a chunk of an array) with the
+compiler checking the claim, and `simd for`, which runs them on the SIMD
+lanes of one thread. `par` is for a loop with a massive amount of work: a
+fork costs microseconds, so a loop that takes less than a millisecond on
+one thread comes out slower under `par for`, while `simd for` costs nothing
+and is the usual gain for a small hot loop. The rules and an example are in
+[reference §22](reference.md#22-threads), and [Parallel loops](parallel_loops.md)
+is the guide.
+
 The standard library is thread-safe where it accesses stateful OS
 functionality.
 
@@ -1726,9 +1737,10 @@ called `goose_init`. The signatures that may cross are the ones from
   `01_tour` and `02_memory`, then jump to whatever looks like your problem.
   `13_linked_list`, `14_bst` and `18_json` are the ones that show the data
   structures in detail; `26_file_tree` uses both pool kinds together.
-* **[`docs/stdlib.md`](stdlib.md)** — the library reference. Fourteen modules:
-  `std`, `dictionary`, `vec`, `math`, `os`, `binary`, `base64`, `csv`,
-  `json`, `regex`, `audio`, `gfx`, `physics`, and `ui`, with Goose interfaces
+* **[`docs/stdlib.md`](stdlib.md)** — the library reference. Twenty-two modules:
+  `std`, `dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`,
+  `math`, `os`, `path`, `time`, `ffi`, `binary`, `base64`, `csv`, `json`,
+  `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`, with Goose interfaces
   under `stdlib/`.
 * **[`docs/goose_spec.md`](goose_spec.md)** — the detailed language rules,
   including why a program may fail to compile. Every "spec §" link in this

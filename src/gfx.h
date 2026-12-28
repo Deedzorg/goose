@@ -45,13 +45,18 @@ inline string EmbeddedShaderPath(const string &from, string_view lit) {
 // Set for --target wasm64-web, whose blobs carry WGSL (gfx_blob.h).
 inline bool web_shaders = false;
 
-inline string CompileShader(const string &source, const string &path, int stage) {
-    // Compiled once per process for a stage, path and source: a language
-    // server checks a program again at every change, and the shader
-    // compiler is the slow part of a check.
+inline string CompileShader(const string &source, const string &path, int stage,
+                            set<string> *inputs) {
+    // A language server checks a program at every change. Only a shader
+    // without includes is determined by its stage, path and source alone.
     static map<tuple<int, string, string>, string> compiled;
     auto key = make_tuple(stage + (web_shaders ? 16 : 0), path, source);
-    if (auto it = compiled.find(key); it != compiled.end()) return it->second;
+    // A depfile needs the paths the preprocessor read, not just the blob.
+    if (!inputs) {
+        if (auto it = compiled.find(key); it != compiled.end()) return it->second;
+    }
+    if (source.find('\0') != string::npos)
+        throw CompileError { cat(path, ": NUL character in shader source") };
     auto r = web_shaders ? gs_shaderc_compile_web(source.c_str(), path.c_str(), stage)
                          : gs_shaderc_compile(source.c_str(), path.c_str(), stage);
     if (!r.blob) {
@@ -60,19 +65,24 @@ inline string CompileShader(const string &source, const string &path, int stage)
         throw CompileError { msg };
     }
     string blob((const char *)r.blob, r.size);
+    if (inputs)
+        for (int i = 0; i < r.include_count; i++) inputs->insert(r.includes[i]);
+    auto cache = !inputs && !r.include_count;
     gs_shaderc_free(&r);
+    if (!cache) return blob;
     return compiled.emplace(std::move(key), std::move(blob)).first->second;
 }
 
 // The blob for the shader file at `path`.
-inline string CompileShaderFile(const string &path) {
+inline string CompileShaderFile(const string &path, set<string> *inputs = nullptr) {
     auto stage = ShaderStageOf(path);
     if (stage < 0)
         throw CompileError { cat("cannot tell the shader stage of ", path,
                                  ": the extension must be .vert, .frag or .comp") };
     string src;
     if (!LoadFile(path, src)) throw CompileError { cat("cannot open shader file: ", path) };
-    return CompileShader(src, path, stage);
+    if (inputs) inputs->insert(path);
+    return CompileShader(src, path, stage, inputs);
 }
 
 // Takes apart a CompileShader message about `path`'s own source: the line
