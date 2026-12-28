@@ -23,7 +23,7 @@ inline bool Locate(Workspace &ws, const Json &params, Located &loc, bool positio
     auto uri = JsonStr(td ? td->Get("uri") : nullptr);
     if (uri.empty()) return false;
     int fileidx;
-    if (!ws.Locate(PathKey(PathOfUri(uri)), loc.an, fileidx)) return false;
+    if (!ws.Locate(PathKeyOfUri(uri), loc.an, fileidx)) return false;
     loc.fi = &loc.an->files[(size_t)fileidx];
     if (position) {
         auto pos = params.Get("position");
@@ -47,6 +47,7 @@ inline string GenericsText(const vector<GenericParam> &gs) {
     string s = "<";
     for (size_t i = 0; i < gs.size(); i++) {
         if (i) s += ", ";
+        if (gs[i].integer) s += "i64 ";
         s += gs[i].name;
         if (gs[i].bound) Append(s, ": ", TypeText(gs[i].bound));
     }
@@ -141,6 +142,7 @@ inline string FnHeader(const SFunction *sf) {
     if (sf->issimd) s += "simd ";
     if (sf->isrec) s += "recursive ";
     if (sf->iscoro) s += "coro ";
+    if (sf->ispure) s += "pure ";
     s += sf->isthread ? "thread_fn " : "fn ";
     Append(s, sf->qname, GenericsText(sf->generics), "(");
     for (size_t i = 0; i < sf->params.size(); i++) {
@@ -148,7 +150,7 @@ inline string FnHeader(const SFunction *sf) {
         if (i) s += ", ";
         if (p.isvar) s += "var ";
         s += p.name;
-        if (p.type) Append(s, ": ", TypeText(p.type));
+        if (p.type) Append(s, p.isdistinct ? ": distinct " : ": ", TypeText(p.type));
         if (p.defaultval) s += " = ...";
     }
     s += ")";
@@ -161,6 +163,12 @@ inline string FnHeader(const SFunction *sf) {
     }
     if (sf->yieldtype) Append(s, " yield ", TypeText(sf->yieldtype));
     if (sf->resumetype) Append(s, " resume ", TypeText(sf->resumetype));
+    if (sf->clause) {
+        Requirement whole;
+        whole.sf = const_cast<SFunction *>(sf);
+        whole.cond = sf->clause;
+        Append(s, " requires ", RequirementText(whole));
+    }
     return s;
 }
 
@@ -198,7 +206,9 @@ inline string SpecsText(const SFunction *sf, size_t most) {
 }
 
 // The keyword of a `let`, `var` or `const` declaration.
-inline const char *VarKeyword(const VarDecl *vd) { return vd->isconst ? "const " : vd->isvar ? "var " : "let "; }
+inline const char *VarKeyword(const VarDecl *vd) {
+    return vd->isreduce ? "reduce var " : vd->isconst ? "const " : vd->isvar ? "var " : "let ";
+}
 
 // Hover headers show at most this many bytes of a constant string initializer.
 inline constexpr size_t MAXCONSTSTR = 64;
@@ -315,7 +325,7 @@ inline string DeclConstValue(const Analysis &an, const VarDecl *src, size_t i) {
 inline string VarDefHeader(const Analysis &an, const VarDef *vd, const VarDecl *decl = nullptr, size_t idx = 0) {
     auto s = decl ? string(VarKeyword(decl))
                   : vd->isparam ? cat("parameter ", vd->isvar ? "var " : "")
-                                : string(vd->isvar ? "var " : "let ");
+                                : string(vd->isreduce ? "reduce var " : vd->isvar ? "var " : "let ");
     Append(s, vd->name, ": ", TypeText(vd->type));
     if (decl) Append(s, DeclConstValue(an, decl, idx));
     return s;
@@ -395,11 +405,11 @@ inline const SFunction *CalleeOf(const Call *c) {
     return nullptr;
 }
 
-// The first clone of a name the check resolved to a variable or a function.
+// The first clone of a name the check resolved to a variable, function or integer generic.
 inline const Ident *ResolvedIdent(const Analysis &an, const Occurrence &occ) {
     auto c = an.Find(occ.node, [](const Node *n) {
         auto x = Is<Ident>(n);
-        return x && (x->vdef || x->fnref);
+        return x && (x->vdef || x->fnref || x->genericint);
     });
     return c ? Is<Ident>(c) : nullptr;
 }
@@ -473,11 +483,7 @@ inline const VarDef *ConstantNamed(const Analysis &an, const Node *n) {
     auto id = Is<Ident>(n);
     if (!id || !an.constants.count(n) || n->expansionbinding || an.patternvariants.count(n)) return nullptr;
     auto g = an.ast->LookupGlobal(id->name, id->ns);
-    if (!g) return nullptr;
-    auto leaf = GlobalLeaf(id->name);
-    for (size_t i = 0; i < g->defs.size() && i < g->names.size(); i++)
-        if (g->names[i] == leaf) return g->defs[i];
-    return nullptr;
+    return g && !g->defs.empty() ? g->defs[0] : nullptr;
 }
 
 // What a STORAGE occurrence names: a global array, or the root struct with
@@ -532,7 +538,7 @@ inline int64_t StartAround(const FileIndex &f, Line start, Line end, size_t offs
 // first.
 inline vector<SFunction *> FunctionsAround(const Analysis &an, const FileIndex &f, size_t offset) {
     vector<pair<int64_t, SFunction *>> around;
-    for (auto sf : an.ast->functions)
+    for (auto sf : an.sourcefunctions)
         if (auto s = StartAround(f, sf->line, sf->end, offset); s >= 0) around.push_back({ s, sf });
     sort(around.begin(), around.end(), [](auto &x, auto &y) { return x.first > y.first; });
     vector<SFunction *> fns;
@@ -811,7 +817,10 @@ inline HoverText HoverIdent(const Located &loc, const Occurrence &occ) {
         return h;
     }
     if (auto ci = ResolvedIdent(an, occ)) {
-        if (ci->vdef) {
+        if (ci->genericint) {
+            // The value can differ across specializations, but its declared type cannot.
+            h.header = cat("integer generic parameter i64 ", id->name);
+        } else if (ci->vdef) {
             h = VarDefHover(an, ci->vdef);
             auto types = an.TypesOf(occ.node, 4);
             if (types.size() > 1) {
@@ -989,7 +998,7 @@ inline HoverText HoverOf(const Located &loc, const Occurrence &occ) {
             auto &p = *occ.param;
             h.header = cat("parameter ", p.isvar ? "var " : "", p.name);
             if (p.type) {
-                Append(h.header, ": ", TypeText(p.type));
+                Append(h.header, p.isdistinct ? ": distinct " : ": ", TypeText(p.type));
             } else {
                 // Untyped: what the specializations gave it.
                 auto idx = (size_t)(occ.param - occ.sf->params.data());
@@ -1010,7 +1019,7 @@ inline HoverText HoverOf(const Located &loc, const Occurrence &occ) {
             break;
         }
         case Occurrence::GENERIC:
-            h.header = cat("type parameter ", occ.generic->name);
+            h.header = cat(occ.generic->integer ? "integer generic parameter i64 " : "type parameter ", occ.generic->name);
             if (occ.generic->bound) Append(h.header, ": ", TypeText(occ.generic->bound));
             break;
         case Occurrence::BINDER: {
@@ -1137,8 +1146,14 @@ inline Place DefinitionOf(const Located &loc, const Occurrence &occ) {
         case Occurrence::IDENT: {
             auto id = Is<Ident>(occ.node);
             if (auto v = PatternVariantOf(an, occ)) return PlaceOfLine(an, v->line, v->name.size());
-            if (auto ci = ResolvedIdent(an, occ))
+            if (auto ci = ResolvedIdent(an, occ)) {
+                if (ci->genericint) {
+                    if (auto g = GenericAt(an, loc.fi->fileidx, occ.start, id->name); g && g->integer)
+                        return PlaceOfLine(an, g->line, g->name.size());
+                    return {};
+                }
                 return ci->vdef ? PlaceOfVarDef(an, ci->vdef) : PlaceOfFn(an, ci->fnref);
+            }
             if (auto g = ConstantNamed(an, id)) return PlaceOfVarDef(an, g);
             if (occ.callee)
                 if (auto call = ResolvedCall(loc, occ)) {
@@ -1381,7 +1396,9 @@ inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modif
         case Occurrence::ENUM:    modifiers = SM_DECLARATION; return ST_ENUM;
         case Occurrence::ALIAS:   modifiers = SM_DECLARATION; return ST_TYPE;
         case Occurrence::VARIANT: modifiers = SM_DECLARATION; return ST_ENUMMEMBER;
-        case Occurrence::GENERIC: modifiers = SM_DECLARATION; return ST_TYPEPARAMETER;
+        case Occurrence::GENERIC:
+            modifiers = SM_DECLARATION | (occ.generic->integer ? SM_READONLY : 0);
+            return occ.generic->integer ? ST_PARAMETER : ST_TYPEPARAMETER;
         case Occurrence::FIELD:   modifiers = SM_DECLARATION | readonly(occ.isvar); return ST_PROPERTY;
         case Occurrence::PARAM:   modifiers = SM_DECLARATION | readonly(occ.isvar); return ST_PARAMETER;
         case Occurrence::GLOBAL: case Occurrence::LOCAL: case Occurrence::BINDER:
@@ -1405,6 +1422,7 @@ inline int SemanticTokenOf(const Located &loc, const Occurrence &occ, int &modif
             auto id = Is<Ident>(occ.node);
             if (PatternVariantOf(an, occ)) return ST_ENUMMEMBER;
             if (auto ci = ResolvedIdent(an, occ)) {
+                if (ci->genericint) { modifiers = SM_READONLY; return ST_PARAMETER; }
                 if (ci->fnref) return ST_FUNCTION;
                 modifiers = readonly(ci->vdef->isvar);
                 return ci->vdef->isparam ? ST_PARAMETER : ST_VARIABLE;
@@ -1599,6 +1617,12 @@ inline bool SignatureHelp(Workspace &ws, const Json &params, JsonOut &j) {
         } else if (c == ')' || c == ']' || c == '}') {
             depth--;
         } else if (c == ',' && depth == 0) {
+            // A type argument list such as Pair<A, B> also has commas at
+            // this depth. Only a comma past the argument can separate it.
+            auto &args = span->call->args;
+            if ((size_t)active < args.size() &&
+                NodeExtent(*loc.fi, args[(size_t)active]).second > (int64_t)i)
+                continue;
             active++;
         }
     }
@@ -1735,12 +1759,7 @@ inline bool References(Workspace &ws, const Json &params, JsonOut &j) {
 }
 
 inline bool IsKeyword(string_view s) {
-    static const set<string_view> keywords = {
-        #define F(t, str) str,
-        TOKENS_KEYWORDS
-        #undef F
-    };
-    return keywords.count(s) > 0;
+    return LookupKeyword(s) != T_IDENT;
 }
 
 inline bool IsIdentifier(string_view s) {
@@ -1988,7 +2007,7 @@ inline const FnExtent *FnOfItem(Workspace &ws, const Json &params, Located &loc,
     auto uri = JsonStr(item ? item->Get("uri") : nullptr);
     if (!start || uri.empty()) return nullptr;
     int fileidx;
-    if (!ws.Locate(PathKey(PathOfUri(uri)), loc.an, fileidx)) return nullptr;
+    if (!ws.Locate(PathKeyOfUri(uri), loc.an, fileidx)) return nullptr;
     loc.fi = &loc.an->files[(size_t)fileidx];
     loc.offset = loc.fi->text.OffsetOfPosition(JsonInt(start->Get("line")), JsonInt(start->Get("character")));
     fns = FnExtents(*loc.an);
@@ -2290,7 +2309,7 @@ inline bool SelectionRanges(Workspace &ws, const Json &params, JsonOut &j) {
 // LSP CompletionItemKind.
 enum CompletionKind {
     CK_METHOD = 2, CK_FUNCTION = 3, CK_FIELD = 5, CK_VARIABLE = 6, CK_MODULE = 9, CK_PROPERTY = 10,
-    CK_ENUM = 13, CK_KEYWORD = 14, CK_ENUMMEMBER = 20, CK_CONSTANT = 21, CK_STRUCT = 22,
+    CK_ENUM = 13, CK_KEYWORD = 14, CK_FOLDER = 19, CK_ENUMMEMBER = 20, CK_CONSTANT = 21, CK_STRUCT = 22,
     CK_TYPEPARAMETER = 25
 };
 
@@ -2433,7 +2452,9 @@ inline void ScopeCompletions(const Located &loc, size_t offset, Completions &out
         for (auto &p : sf->params)
             out.Add(p.name, CK_VARIABLE, 0, cat("parameter ", p.isvar ? "var " : "", p.name,
                                                  p.type ? cat(": ", TypeText(p.type)) : string()));
-        for (auto &g : sf->generics) out.Add(g.name, CK_TYPEPARAMETER, 0, cat("type parameter ", g.name));
+        for (auto &g : sf->generics)
+            out.Add(g.name, g.integer ? CK_CONSTANT : CK_TYPEPARAMETER, 0,
+                    cat(g.integer ? "integer generic parameter i64 " : "type parameter ", g.name));
         if (sf->body) walk(sf->body);
     }
     auto filens = enclosing.empty() ? NamespaceOfFile(ast, f.fileidx) : enclosing[0]->ns;
@@ -2520,7 +2541,7 @@ inline void MemberCompletions(const Located &loc, size_t dotpos, Completions &ou
     auto fields = [&](const vector<Field> &fs, const vector<TypeExpr *> *ftypes = nullptr) {
         for (size_t i = 0; i < fs.size(); i++) {
             auto &fld = fs[i];
-            if (fld.ispad) continue;
+            if (fld.ispad || fld.hidden) continue;
             auto ft = ftypes && i < ftypes->size() && (*ftypes)[i] ? (*ftypes)[i] : fld.type;
             out.Add(fld.name, CK_FIELD, 0, cat(fld.isconst ? "let " : "", fld.name, ": ", TypeText(ft)), fld.doc);
         }
@@ -2541,7 +2562,7 @@ inline void MemberCompletions(const Located &loc, size_t dotpos, Completions &ou
     if (!type) {
         for (auto st : ast.structs) fields(st->fields);
         for (auto en : ast.enums) for (auto &v : en->variants) fields(v.fields);
-        for (auto sf : ast.functions)
+        for (auto sf : an.sourcefunctions)
             if (!sf->isnested && !sf->params.empty()) out.Add(sf->name, CK_METHOD, 1, FnHeader(sf), sf->doc);
         builtins(BR_ANY);
         return;
@@ -2566,7 +2587,7 @@ inline void MemberCompletions(const Located &loc, size_t dotpos, Completions &ou
         auto enclosing = FunctionsAround(an, f, dotpos);
         auto usens = enclosing.empty() ? NamespaceOfFile(ast, f.fileidx) : enclosing[0]->ns;
         auto tns = NominalNs(type);
-        for (auto sf : ast.functions)
+        for (auto sf : an.sourcefunctions)
             if (!sf->isnested && !sf->params.empty() && (sf->ns.empty() || sf->ns == usens || sf->ns == tns) &&
                 FirstParamTakes(sf->params[0].type, type))
                 out.Add(sf->name, CK_METHOD, 1, FnHeader(sf), sf->doc);
@@ -2583,6 +2604,78 @@ inline void MemberCompletions(const Located &loc, size_t dotpos, Completions &ou
     }
 }
 
+// On an `import` line, the modules and directories of the one directory the
+// components before the cursor name, in each place ParseProgram looks, in
+// its order: the importing file's package and relative directory, the
+// packages the root declared, the blessed packages by name, and the standard
+// library. A buffer not on disk counts as a module too. No directory is
+// walked deeper than that one. False where the text is not an import name,
+// a function's body or a comment included.
+inline bool ImportCompletions(Workspace &ws, const Located &loc, size_t start, Completions &out) {
+    auto &ast = *loc.an->ast;
+    auto &text = loc.fi->text.text;
+    auto line = string_view(text).substr(0, start);
+    line.remove_prefix(line.rfind('\n') + 1);
+    auto skipblanks = [&] { while (!line.empty() && (line[0] == ' ' || line[0] == '\t')) line.remove_prefix(1); };
+    skipblanks();
+    if (line.size() < 7 || line.substr(0, 6) != "import" || IsIdentCont(line[6]) ||
+        !FunctionsAround(*loc.an, *loc.fi, start).empty())
+        return false;
+    line.remove_prefix(6);
+    skipblanks();
+    auto relative = !line.empty() && line[0] == '.';
+    if (relative) line.remove_prefix(1);
+    string sub;   // The components before this one, each with its slash.
+    for (auto c : line) {
+        if (c != '.' && !IsIdentCont(c)) return false;
+        sub += c == '.' ? '/' : c;
+    }
+    auto &self = ast.sources[(size_t)loc.fi->fileidx].first;
+    auto selfkey = PathKey(self);
+    auto list = [&](const string &dir, const string &detail) {
+        auto add = [&](const string &path, const string &name, int kind) {
+            if (name.empty() || !IsIdentStart(name[0]) || LookupKeyword(name) != T_IDENT ||
+                !all_of(name.begin(), name.end(), [](char c) { return IsIdentCont(c); }))
+                return;
+            if (PathKey(path) == selfkey) out.seen.insert(name);
+            else out.Add(name, kind, 0, detail);
+        };
+        std::error_code ec;
+        for (filesystem::directory_iterator it(filesystem::path(dir), ec), end;
+             !ec && it != end; it.increment(ec)) {
+            auto &p = it->path();
+            std::error_code fec;
+            auto isdir = it->is_directory(fec);
+            if (fec) continue;
+            if (isdir) add(p.string(), p.filename().string(), CK_FOLDER);
+            else if (p.extension() == ".goose") add(p.string(), p.stem().string(), CK_MODULE);
+        }
+        for (auto &[key, doc] : ws.open) {
+            if (PathKey(DirOf(doc.path)) != PathKey(dir) ||
+                filesystem::path(doc.path).extension() != ".goose")
+                continue;
+            add(doc.path, PathStem(doc.path), CK_MODULE);
+        }
+    };
+    if (relative) {
+        list(cat(DirOf(self), sub), "relative module");
+        return true;
+    }
+    auto pkg = (size_t)ast.filepkg[(size_t)loc.fi->fileidx];
+    list(cat(ast.packages[pkg].root, sub), "module");
+    for (size_t i = 1; i < ast.packages.size(); i++) {
+        auto &p = ast.packages[i];
+        if (i == pkg || p.stdlib) continue;
+        if (sub.empty()) out.Add(p.name, CK_MODULE, 0, "package");
+        else if (sub.rfind(p.name + "/", 0) == 0)
+            list(cat(p.root, sub.substr(p.name.size() + 1)), cat("package ", p.name));
+    }
+    if (sub.empty())
+        for (auto &b : BlessedTable()) out.Add(b.import, CK_MODULE, 0, cat("package ", b.package));
+    for (auto &dir : ws.stdlibdirs) list(cat(dir, sub), "standard library");
+    return true;
+}
+
 inline bool Completion(Workspace &ws, const Json &params, JsonOut &j) {
     Located loc;
     if (!Locate(ws, params, loc)) return false;
@@ -2593,7 +2686,8 @@ inline bool Completion(Workspace &ws, const Json &params, JsonOut &j) {
     auto start = offset;
     while (start > 0 && IsIdentCont(text[start - 1])) start--;
     Completions out;
-    if (start > 0 && text[start - 1] == '.' && !(start > 1 && text[start - 2] == '.')) {
+    if (ImportCompletions(ws, loc, start, out)) {
+    } else if (start > 0 && text[start - 1] == '.' && !(start > 1 && text[start - 2] == '.')) {
         MemberCompletions(loc, start - 1, out);
     } else if (start > 1 && text[start - 1] == ':' && text[start - 2] == ':') {
         auto nsend = start - 2;
@@ -2694,82 +2788,33 @@ inline string_view LineBody(string_view l) {
     return l;
 }
 
-// A line's text without its whitespace: what lines must share to be the
-// same line reformatted (spaced or indented otherwise).
-inline string Squeezed(string_view l) {
-    string out;
-    for (auto c : l) if (c != ' ' && c != '\t' && c != '\r' && c != '\n') out += c;
-    return out;
-}
-
-// The changes formatting makes to the lines [lo, hi) of `text` (byte
-// offsets at line starts; `hi` past the end for the last line), from the
-// runs of changed lines LineChanges finds: each run's lines are paired with
-// the formatted ones by a line diff of their text without whitespace, so a
-// reindented line is the same line changed, and lines the formatter drops
-// or puts in (blank lines it collapses) are edits of their own. Only the
-// edits within the range are kept, so lines outside it never change. An
-// edit spanning lines both in and out of the range (lines joined into one)
-// is left out; formatting the whole statement does it.
-inline vector<TextChange> RangeChanges(string_view text, const vector<TextChange> &changes, size_t lo, size_t hi) {
+// The changes to the lines [lo, hi). Layout records the source lines of
+// its output so that repeated identical statements stay paired with their
+// own lines. The indentation of a multi-line string, including its closing
+// delimiter, must change as a unit or its value can change.
+inline vector<TextChange> RangeChanges(string_view text, string_view formatted,
+                                       const vector<pair<size_t, size_t>> &spans, size_t lo, size_t hi) {
     vector<TextChange> out;
-    auto keep = [&](size_t s, size_t e, string nt) {
-        if (s >= lo && (s == e ? s < hi : e <= hi)) out.push_back({ s, e, std::move(nt) });
+    auto from = LinesOf(text), to = LinesOf(formatted);
+    size_t i = 0, j = 0, off = 0;
+    auto dropblank = [&](size_t end) {
+        while (i < min(end, lo)) off += from[i++].size();
+        auto start = off;
+        while (i < min(end, hi)) off += from[i++].size();
+        if (off > start) out.push_back({ start, off, "" });
     };
-    for (auto &c : changes) {
-        auto from = LinesOf(text.substr(c.start, c.end - c.start));
-        auto to = LinesOf(c.text);
-        auto n = from.size(), m = to.size();
-        // Which lines of the run stay: one for one where the count is the
-        // same, else the longest common subsequence (for a run of a sane
-        // size; a huge one is kept whole if the range holds it).
-        vector<pair<size_t, size_t>> same;   // (from index, to index), in order.
-        if (n == m) {
-            for (size_t i = 0; i < n; i++) same.push_back({ i, i });
-        } else if (n * m <= 4000000) {
-            vector<string> fk, tk;
-            for (auto l : from) fk.push_back(Squeezed(l));
-            for (auto l : to) tk.push_back(Squeezed(l));
-            vector<vector<uint32_t>> lcs(n + 1, vector<uint32_t>(m + 1, 0));
-            for (size_t i = n; i-- > 0;)
-                for (size_t k = m; k-- > 0;)
-                    lcs[i][k] = fk[i] == tk[k] ? lcs[i + 1][k + 1] + 1 : max(lcs[i + 1][k], lcs[i][k + 1]);
-            for (size_t i = 0, k = 0; i < n && k < m;) {
-                if (fk[i] == tk[k]) { same.push_back({ i, k }); i++; k++; }
-                else if (lcs[i + 1][k] >= lcs[i][k + 1]) i++;
-                else k++;
-            }
-        } else {
-            keep(c.start, c.end, c.text);
-            continue;
-        }
-        same.push_back({ n, m });   // The end, as one more line that stays.
-        // Between two paired lines: the lines replaced, one edit a line
-        // where as many go as come, else one edit for the stretch.
-        size_t i = 0, k = 0, off = c.start;
-        for (auto [si, sk] : same) {
-            auto start = off;
-            for (auto x = i; x < si; x++) off += from[x].size();
-            if (si - i == sk - k) {
-                auto lineoff = start;
-                for (size_t d = 0; d < si - i; d++) {
-                    keep(lineoff, lineoff + from[i + d].size(), string(to[k + d]));
-                    lineoff += from[i + d].size();
-                }
-            } else if (si > i || sk > k) {
-                string nt;
-                for (auto x = k; x < sk; x++) nt += to[x];
-                keep(start, off, std::move(nt));
-            }
-            if (si < n) {
-                // A paired line: the same line, changed or not.
-                if (LineBody(from[si]) != LineBody(to[sk])) keep(off, off + from[si].size(), string(to[sk]));
-                off += from[si].size();
-            }
-            i = si + 1;
-            k = sk + 1;
+    for (auto [first, last] : spans) {
+        dropblank(first);
+        if (i >= hi) return out;
+        auto within = first >= lo && last <= hi;
+        for (; i < last; i++, j++) {
+            auto end = off + from[i].size();
+            if (within && LineBody(from[i]) != LineBody(to[j]))
+                out.push_back({ off, end, string(to[j]) });
+            off = end;
         }
     }
+    if (i < hi) dropblank(from.size());
     return out;
 }
 
@@ -2788,10 +2833,11 @@ inline vector<TextChange> RangeChanges(string_view text, const vector<TextChange
 inline int FormatDocument(Workspace &ws, const Json &params, JsonOut &j, string &error, bool ranged = false) {
     auto td = params.Get("textDocument");
     auto uri = JsonStr(td ? td->Get("uri") : nullptr);
-    auto it = ws.open.find(PathKey(PathOfUri(uri)));
+    auto it = ws.open.find(PathKeyOfUri(uri));
     if (uri.empty() || it == ws.open.end()) return 0;
     auto &text = it->second.text;
-    auto res = Format(text, it->second.path);
+    vector<pair<size_t, size_t>> spans;
+    auto res = Format(text, it->second.path, false, ranged ? &spans : nullptr);
     if (!res.ok) {
         if (res.internal.empty()) return 0;
         error = cat("internal error formatting ", it->second.path, ": ", res.internal);
@@ -2801,8 +2847,11 @@ inline int FormatDocument(Workspace &ws, const Json &params, JsonOut &j, string 
     t.Index(text);
     // A byte-order mark the editor kept in the text is no line's.
     auto bom = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? (size_t)3 : 0;
-    auto changes = LineChanges(string_view(text).substr(bom), res.text);
-    if (ranged) {
+    auto source = string_view(text).substr(bom);
+    vector<TextChange> changes;
+    if (!ranged) {
+        changes = LineChanges(source, res.text);
+    } else {
         // The lines [first, last] the range touches, clamped to the
         // document (positions are uintegers a client may send at their
         // largest); a range ending at the start of a line does not touch
@@ -2820,15 +2869,10 @@ inline int FormatDocument(Workspace &ws, const Json &params, JsonOut &j, string 
             return 0;
         }
         auto nlines = (int64_t)t.Lines();
-        if (last < 0 || first >= nlines || first > last) {
-            changes.clear();
-        } else {
-            first = max<int64_t>(first, 0);
-            last = min<int64_t>(last, nlines - 1);
-            auto lo = t.linestarts[(size_t)first];
-            auto hi = last + 1 < nlines ? t.linestarts[(size_t)last + 1] : text.size() + 1;
-            changes = RangeChanges(string_view(text).substr(bom), changes, lo - min(lo, bom), hi - min(hi, bom));
-        }
+        first = max<int64_t>(first, 0);
+        last = min<int64_t>(last, nlines - 1);
+        if (first <= last)
+            changes = RangeChanges(source, res.text, spans, (size_t)first, (size_t)last + 1);
     }
     j.BeginArray();
     auto place = [&](const char *key, size_t offset) {

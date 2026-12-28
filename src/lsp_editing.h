@@ -1,9 +1,10 @@
 // Goose compiler — the language server's editing features (docs/design/
 // language_server.md §6): prepare rename, document highlights, go to type
-// definition, and code actions (quick fixes for a redundant `&` and for an
-// unknown name, and the fix-all action). Each takes the request's params
-// and writes its result, or writes nothing and returns false for a null
-// result; what they find names with is lsp_features.h's.
+// definition, and code actions (quick fixes for a redundant `&`, immutable
+// `let` bindings, by-value `for`/`match` binders, and unknown names, plus
+// the fix-all action). Each takes the request's params and writes its
+// result, or writes nothing and returns false for a null result; what they
+// find names with is lsp_features.h's.
 #pragma once
 
 namespace goose {
@@ -29,24 +30,6 @@ inline bool PrepareRename(Workspace &ws, const Json &params, JsonOut &j, string 
     return true;
 }
 
-// Whether the occurrence of a name at [start, end) is assigned there: an
-// `=` (not `==` or `=>`), a compound assignment (`+=`, `<<=`...) or an
-// `++`/`--` after it, or an `++`/`--` before it. From the text: a field or
-// element assigned through the name (`x.f = 1`, `x[i] = 1`) is a read of
-// the name.
-inline bool AssignedAt(string_view text, size_t start, size_t end) {
-    auto i = end;
-    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) i++;
-    auto rest = text.substr(i);
-    if (rest.substr(0, 2) == "++" || rest.substr(0, 2) == "--") return true;
-    if (!rest.empty() && rest[0] == '=') return rest.size() < 2 || (rest[1] != '=' && rest[1] != '>');
-    for (auto op : { "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=" })
-        if (rest.substr(0, strlen(op)) == op) return true;
-    auto j = start;
-    while (j > 0 && (text[j - 1] == ' ' || text[j - 1] == '\t')) j--;
-    return j >= 2 && (text.substr(j - 2, 2) == "++" || text.substr(j - 2, 2) == "--");
-}
-
 // `textDocument/documentHighlight`: every occurrence in the document of
 // what the name at the position declares or uses, as references finds them
 // but in this file of this analysis only: the declaration, a field's
@@ -68,8 +51,7 @@ inline bool DocumentHighlights(Workspace &ws, const Json &params, JsonOut &j) {
                 j.BeginObject();
                 j.Key("range");
                 WriteRange(j, loc.fi->text, o.start, o.start + o.len);
-                auto write = o.IsDeclaration() || o.kind == Occurrence::INIT ||
-                             AssignedAt(loc.fi->text.text, o.start, o.start + o.len);
+                auto write = o.IsDeclaration() || o.kind == Occurrence::INIT || o.assigned;
                 j.Member("kind", (int64_t)(write ? 3 : 2));   // Write, Read.
                 j.EndObject();
             }
@@ -409,6 +391,36 @@ inline size_t RedundantAmpersandAt(string_view text, size_t start) {
 
 inline bool IsRedundantRef(string_view message) { return message.substr(0, 12) == "redundant &:"; }
 
+// The edit Diagnostic::fix stands for: `len` bytes at a place replaced by
+// `text`. At no known place where the declaration is not one to change: a
+// parameter's, a `const` one, a field's, or one of a library.
+struct DeclarationEdit { Place at; size_t len = 0; string text, title; };
+
+inline DeclarationEdit EditOfFix(const Analysis &an, const Diagnostic::Fix &fix) {
+    Place at;
+    for (size_t i = 0; i < an.files.size() && !at.Known(); i++) at = an.PlaceOfView((int)i, fix.name);
+    if (!at.Known() || an.ast->StdlibFile(at.fileidx) || an.ast->FetchedOrBuiltinFile(at.fileidx)) return {};
+    if (fix.byref)
+        return { at, 0, "&", cat("Bind `", fix.name, "` by reference (`&", fix.name, "`)") };
+    auto &file = an.files[(size_t)at.fileidx];
+    auto decl = file.At(at.start);
+    auto vd = decl ? Is<VarDecl>(decl->node) : nullptr;
+    if (!vd || vd->isvar || vd->isconst || vd->names.empty()) return {};
+    auto start = file.text.OffsetOf(vd->line.line, vd->line.col);
+    auto end = an.OffsetOfView(at.fileidx, vd->names[0]);
+    if (start < 0 || end < start) return {};
+    // The declaration may start with reusable[] and comments can contain "let".
+    string_view text = file.text.text;
+    for (auto i = (size_t)start; i + 3 <= (size_t)end;) {
+        if (text.substr(i, 3) == "let") {
+            at.start = i;
+            return { at, 3, "var", "Change `let` to `var`" };
+        }
+        i = max(i + 1, SkipCommentOrLiteral(text, i));
+    }
+    return {};
+}
+
 // One text edit, as the protocol has it.
 inline void WriteTextEdit(JsonOut &j, const TextIndex &t, size_t start, size_t end, string_view text) {
     j.BeginObject();
@@ -445,6 +457,9 @@ inline void WriteJson(JsonOut &j, const Json &v) {
 // `textDocument/codeAction`: the quick fixes for the diagnostics the client
 // sends in the request's context, on the analyzed text of the document:
 //   - "redundant &: ..." warnings: remove the `&`;
+//   - a diagnostic whose checker-recorded `Diagnostic::fix` names a `let`
+//     declaration or by-value `for`/`match` binder (outside library files):
+//     replace `let` with `var`, or insert `&` before the binder;
 //   - an unknown name, function, member, type or field: each declared or
 //     builtin name of its kind within a few edits of it, nearest first;
 // and with `only` asking for `source` or `source.fixAll` (or not asking),
@@ -456,7 +471,6 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
     auto &an = *loc.an;
     auto &t = loc.fi->text;
     auto text = t.text;
-    auto uri = loc.fi->uri;
     auto context = params.Get("context");
     auto diags = context ? context->Get("diagnostics") : nullptr;
     auto only = context ? context->Get("only") : nullptr;
@@ -470,9 +484,9 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
     auto offsetOf = [&](const Json *pos) {
         return pos ? t.OffsetOfPosition(JsonInt(pos->Get("line")), JsonInt(pos->Get("character"))) : (size_t)0;
     };
-    // An action with one edit in this document, for the diagnostic `d`.
-    auto action = [&](const string &title, const char *kind, const Json *d, bool preferred,
-                      const vector<tuple<size_t, size_t, string>> &edits) {
+    // An action with edits in the file `f`, for the diagnostic `d`.
+    auto actionin = [&](const FileIndex &f, const string &title, const char *kind, const Json *d,
+                        bool preferred, const vector<tuple<size_t, size_t, string>> &edits) {
         j.BeginObject();
         j.Member("title", title);
         j.Member("kind", kind);
@@ -487,13 +501,36 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
         j.BeginObject();
         j.Key("changes");
         j.BeginObject();
-        j.Key(uri);
+        j.Key(f.uri);
         j.BeginArray();
-        for (auto &[s, e, nt] : edits) WriteTextEdit(j, t, s, e, nt);
+        for (auto &[s, e, nt] : edits) WriteTextEdit(j, f.text, s, e, nt);
         j.EndArray();
         j.EndObject();
         j.EndObject();
         j.EndObject();
+    };
+    auto action = [&](const string &title, const char *kind, const Json *d, bool preferred,
+                      const vector<tuple<size_t, size_t, string>> &edits) {
+        actionin(*loc.fi, title, kind, d, preferred, edits);
+    };
+    // The fix the checker recorded with a diagnostic, in the analysis of
+    // whichever root reported it.
+    auto declarationfix = [&](const Json &d, string_view message, size_t start) {
+        for (auto &r : ws.roots) {
+            if (!r->analysis) continue;
+            auto &ran = *r->analysis;
+            for (auto &e : ran.diags) {
+                if (e.fix.name.empty() || message.substr(0, e.message.size()) != e.message ||
+                    e.where.fileidx < 0 || e.where.fileidx >= (int)ran.files.size() ||
+                    ran.files[(size_t)e.where.fileidx].uri != loc.fi->uri ||
+                    t.OffsetOf(e.where.line, e.where.col) != (int64_t)start) continue;
+                auto edit = EditOfFix(ran, e.fix);
+                if (!edit.at.Known()) continue;
+                actionin(ran.files[(size_t)edit.at.fileidx], edit.title, "quickfix", &d, true,
+                         { { edit.at.start, edit.at.start + edit.len, edit.text } });
+                return;
+            }
+        }
     };
     j.BeginArray();
     // Whether a diagnostic asked about is a redundant `&`: the action fixing
@@ -513,6 +550,7 @@ inline bool CodeActions(Workspace &ws, const Json &params, JsonOut &j) {
                 }
                 continue;
             }
+            declarationfix(d, message, start);
             auto u = UnknownNameIn(message);
             if (u.kind == UnknownName::NONE) continue;
             // After a `.`: a member, or a field read through one (`p.f`);
