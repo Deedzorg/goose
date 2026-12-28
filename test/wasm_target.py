@@ -35,6 +35,9 @@ THREAD_FIXTURES_SKIPPED = {
     "thread_stack_overflow",
 }
 
+# Fixtures of parallel loops, whose pool of threads the build must link for.
+PAR_FIXTURES = ["par_for_rules", "par_for_nested", "par_for_captured_arrays", "spmd_par"]
+
 # Thread after thread, each with stacks of its own: without their regions
 # reused, 300 of them would take 39 GB of a 16 GB memory.
 MANY_THREADS = """import std;
@@ -96,8 +99,8 @@ def _build(exe, src, out, extra=()):
 
 
 def check_thread_fixtures(exe, work):
-    """Every test/threads fixture but THREAD_FIXTURES_SKIPPED, as wasm64 under
-    Node: its stdout as expected/<name>.out, and where expected/<name>.aborts
+    """Every test/threads fixture but THREAD_FIXTURES_SKIPPED, and PAR_FIXTURES,
+    as wasm64 under Node: its stdout as expected/<name>.out, and where expected/<name>.aborts
     says it aborts, a failing exit with expected/<name>.stderr's text."""
     expected = TESTDIR / "expected"
 
@@ -119,11 +122,12 @@ def check_thread_fixtures(exe, work):
         if aborts and stderr.exists() and tc.decode(stderr.read_bytes()).strip() not in err:
             wrong.append("stderr lacks expected/" + stderr.name)
         if wrong:
-            raise RuntimeError(f"test/threads/{src.name} as wasm64: {', '.join(wrong)}:\n"
+            raise RuntimeError(f"test/{src.parent.name}/{src.name} as wasm64: {', '.join(wrong)}:\n"
                                f"{(out + err)[:2000]}")
 
     fixtures = [f for f in sorted((TESTDIR / "threads").glob("*.goose"))
                 if f.stem not in THREAD_FIXTURES_SKIPPED]
+    fixtures += [TESTDIR / "codegen" / f"{name}.goose" for name in PAR_FIXTURES]
     with concurrent.futures.ThreadPoolExecutor(max(1, min(6, (os.cpu_count() or 2) // 2))) as ex:
         for f in ex.map(one, fixtures):
             pass
