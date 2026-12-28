@@ -2500,7 +2500,8 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
         if code != 0:
             r.fail("root call caches", out + err)
             return
-        text = cfile.read_text()
+        # --growth-checks adds a check after each push, which names the stack.
+        text = re.sub(r"^ *GS_GROWN\(.*\);\n", "", cfile.read_text(), flags=re.MULTILINE)
         def body(name):
             match = re.search(rf"^static [^\n;]*\b{name}_g\w*\([^\n]*\) \{{\n(.*?)^\}}\n",
                               text, re.MULTILINE | re.DOTALL)

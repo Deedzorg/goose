@@ -157,7 +157,7 @@ static void reserve_one(uint8_t *args) {
 }
 
 static void check_reservation_limit(void) {
-    gs_rt_start(0, NULL, 4 * GS_REGION_MIN, GS_STACK_GAP, GS_STACK_BUDGET, 0, 1, 0);
+    gs_rt_start(0, NULL, 4 * GS_REGION_MIN, GS_STACK_GAP, GS_STACK_BUDGET, 0, 1, 0, 0);
     int64_t first = gs_thread_spawn(reserve_one, NULL, 0, 0);
     gs_mutex_lock(&test_mutex);
     while (!waiting) gs_cond_wait(&test_cond, &test_mutex);
@@ -404,10 +404,10 @@ int main(void) {
     check(counter_add(&live_allocations, 0) == 0 && counter_add(&live_regions, 0) == 0,
           "the program started again ends as cleanly");
     /* A shared runtime may next serve a program without worker regions. */
-    gs_rt_start(0, NULL, GS_STACK_RESERVE, GS_STACK_GAP, 1, 0, 1, 0);
+    gs_rt_start(0, NULL, GS_STACK_RESERVE, GS_STACK_GAP, 1, 0, 1, 0, 0);
     check(gs_hardware_threads() == 1, "a small stack budget caps the worker count");
     gs_rt_stop();
-    gs_rt_start(0, NULL, GS_STACK_RESERVE, GS_STACK_GAP, 1, 0, 0, 0);
+    gs_rt_start(0, NULL, GS_STACK_RESERVE, GS_STACK_GAP, 1, 0, 0, 0, 0);
     check(gs_thread_cap == INT64_MAX && gs_hardware_threads() == gs_os_threads(),
           "a program without worker regions has no worker cap");
     gs_rt_stop();
