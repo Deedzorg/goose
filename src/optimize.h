@@ -107,8 +107,13 @@ struct Optimizer {
     // times the size the use rule allows is worth its copy there, which is
     // what keeps a small wrapper around inlined code from staying a call
     // inside a hot loop.
-    int loopdepth = 0;
+    vector<Node *> loopnodes;
     static constexpr int LOOPNCU = 4;
+    // The simd for bodies around it (§11.3): every call there is inlined
+    // whatever the size rules say, and one Goose cannot inline is left to
+    // the C compiler as GS_INLINE (TryInline), so the loop the C compiler
+    // vectorizes is one body.
+    int simddepth = 0;
     // The largest callee the used-once rule inlines. A used-once callee adds
     // no code where it is inlined, but every walk of its caller pays for the
     // size again. Without a limit, a program's single-use helpers fold into
@@ -176,8 +181,7 @@ struct Optimizer {
         if (!a || !b || a->kind != b->kind) return false;
         switch (a->kind) {
             case TY_INT:
-                return a->intstorage == b->intstorage && !a->ix == !b->ix &&
-                       (!a->ix || (a->ix->arr == b->ix->arr && a->ix->upto == b->ix->upto));
+                return a->intstorage == b->intstorage && SameIndexT(a->ix, b->ix);
             case TY_FLT:  return a->fltstorage == b->fltstorage;
             case TY_BOOL: case TY_VOID: return true;
             default: return false;
@@ -277,7 +281,7 @@ struct Optimizer {
     // ------------------------------------------------------------------
     // Write/address analysis. Writes through references and member growth ops
     // don't need tracking here: only scalar variables are ever propagated,
-    // and a reference to a scalar requires an explicit &x (counted below).
+    // and a scalar passed by address is counted below.
 
     void Analyze(Node *n) {
         if (!n) return;
@@ -289,9 +293,13 @@ struct Optimizer {
             if (u->op == T_BITAND)
                 if (auto id = Is<Ident>(u->child)) if (id->vdef) facts[id->vdef].addrof++;
         } else if (auto c = Is<Call>(n)) {
+            auto an = c->ArgNodes();
+            // replace takes the address of its first argument, even for
+            // a scalar handle, without an explicit & in the source.
+            if (c->builtin == B_REPLACE)
+                if (auto id = Is<Ident>(an[0]); id && id->vdef) facts[id->vdef].addrof++;
             // A format overload taking by reference a variable print, str or
             // format renders is handed the variable (§3.7), as `&x` would be.
-            auto an = c->ArgNodes();
             for (size_t k = 0; k < an.size(); k++)
                 if (auto id = Is<Ident>(an[k]); id && id->vdef && HookedByRef(c, k))
                     facts[id->vdef].addrof++;
@@ -310,6 +318,18 @@ struct Optimizer {
 
     Node *RestoreType(Node *v, TypeExpr *to);
     Node *TryInline(Call *c);   // Defined after Inliner below.
+
+    // A check in an inlined helper can have a source location outside the
+    // checkfree function. BCE follows the enclosing InlineBlocks for these
+    // checks and for calls that still have their own bodies (§7.14).
+    static bool NeedsCheckfreeScope(Node *n) {
+        if (!n) return false;
+        if (Is<Call>(n) || Is<Index>(n) || Is<SliceExpr>(n)) return true;
+        if (auto ac = Is<AsCast>(n); ac && ac->totype->ix) return true;
+        auto found = false;
+        RunChildren(n, [&](Node *ch) { found = found || NeedsCheckfreeScope(ch); });
+        return found;
+    }
 
     // C nesting. Codegen opens a C block for every Block -- a function or
     // inlined body, an arm, a loop body -- but the then-block of a flat if
@@ -349,7 +369,6 @@ struct Optimizer {
     // which operands carry a value from one iteration to the next.
     unique_ptr<Reassociator> reassoc;
     Node *TryReassoc(Call *c);
-    vector<Node *> loopnodes;
     int reassociated = 0;
 
     // ------------------------------------------------------------------
@@ -463,18 +482,18 @@ struct Optimizer {
 
     void OptBlock(Block *b) {
         depth++;
-        vector<Node *> out;
+        size_t kept = 0;
         auto dead = false;
         for (auto st : b->stmts) {
             if (dead) break;  // Statically unreachable after a hard jump.
             auto r = OptStmt(st);
             if (!r) continue;
-            out.push_back(r);
+            b->stmts[kept++] = r;
             // The checker leaves values after program termination unadapted:
             // they never reach a destination and must not become C assignments.
             if (Jumps(r)) dead = true;
         }
-        b->stmts = std::move(out);
+        b->stmts.resize(kept);
         if (b->tail) {
             if (dead) {
                 // Folding introduced divergence before the tail; the block no
@@ -524,6 +543,9 @@ struct Optimizer {
         auto multiret = sp->rets.size() > 1;
         function<void(Node *, int)> rec = [&](Node *n, int d) {
             if (!n) return;
+            // A `requires` clause does not count toward its function's size:
+            // declaring one leaves the calls inlined that were.
+            if (auto c = Is<Call>(n); c && c->req) return;
             info.nodecount++;
             if (Is<Block>(n)) info.nest = max(info.nest, ++d);   // Its children sit inside it.
             if (auto c = Is<Call>(n)) {
@@ -539,6 +561,7 @@ struct Optimizer {
                 };
                 if (c->builtin < 0) callee(c->spec);
                 for (auto k : c->dispatch) callee(k);
+                for (auto &fs : c->fmtspecs) callee(fs.second);
             }
             RunChildren(n, [&](Node *ch) { rec(ch, d + Around(n, ch)); });
         };
@@ -584,6 +607,26 @@ struct Optimizer {
         if (any) OptBlock(sp->body);
     }
 
+    // How many of a body's first statements check its `requires` clause
+    // (Requirement).
+    static size_t Requires(const Block *b) {
+        size_t n = 0;
+        for (; n < b->stmts.size(); n++)
+            if (auto c = Is<Call>(b->stmts[n]); !c || !c->req || c->req->call.line) break;
+        return n;
+    }
+
+    // The checks among stmts that stand at the head of a function's body
+    // become those of one call of it, at `call`, passing args.
+    void RequireAt(span<Node *const> stmts, Line call, const vector<Node *> &args) {
+        for (auto st : stmts) {
+            auto c = Is<Call>(st);
+            if (!c || !c->req || c->req->call.line) continue;
+            auto &r = *c->req;
+            c->req = ast.NewRequirement({ r.sf, r.cond, call, RequirementText(r, &args) });
+        }
+    }
+
     // Accumulator tail-recursion elimination, defined in optimize_tre.h.
     void TailRecurse(FnSpec *sp);
 
@@ -624,10 +667,14 @@ struct Optimizer {
         // Globals first (fold only), so constant let globals propagate into
         // every body below.
         caninline = false;
-        for (auto g : ast.globals) OptGlobal(g);
+        for (auto g : ast.globals) {
+            ast.CheckCancel();
+            OptGlobal(g);
+        }
         // Every reachable specialization, callees before callers.
         caninline = nc > 0;
         for (auto sp : postorder) {
+            ast.CheckCancel();
             curspec = sp;
             SetupBaseCase(sp);
             OptBody(sp);
@@ -737,8 +784,9 @@ struct Inliner {
     }
 
     // The free variables a copied call to a nested function passes: what the
-    // original call passed, as copied, and every captured variable of the
-    // body this copy replaced.
+    // original call passed, as copied, and every variable of the body this
+    // copy replaced, since the callee's effects (BCE::CallKills) also name
+    // what a captured reference points at, which need not be captured.
     void RemapFreeVars(const Call *from, Call *to) {
         auto add = [&](VarDef *v, VarDef *nv) {
             if (v == nv) return;
@@ -746,7 +794,7 @@ struct Inliner {
             to->fvremap.push_back({ v, nv });
         };
         for (auto &p : from->fvremap) add(p.first, Remap(p.second));
-        for (auto &kv : vmap) if (kv.first->captured) add(kv.first, kv.second);
+        for (auto &kv : vmap) add(kv.first, kv.second);
         for (auto &kv : outer) add(kv.first, kv.second);
     }
 
@@ -771,6 +819,9 @@ struct Inliner {
         cpdepth++;
         auto r = n->Cp1(*this);
         r->end = n->end;
+        // A field default's source is outside its user. Keep the innermost
+        // user through successive copies, unless the call takes its place.
+        if (r->line.inlinedspec < 0) r->line.inlinedspec = src->id;
         if (atsite && ast.StdlibFile(r->line.fileidx)) {
             r->line = site;
             r->end = Line {};
@@ -797,12 +848,14 @@ struct Inliner {
     // A copied variable's provenance still names the variables of the body
     // it was copied from; point it at their copies, so that an analysis
     // following a copied reference to its root (BCE's aliasing) lands on the
-    // variable the copied body declares. A root the copy does not own -- an
-    // outer local, a parameter's class root -- stays as it is.
+    // variable the copied body declares, or the one the call being inlined
+    // passes for an outer local. Any other root, such as a parameter's class
+    // root, stays as it is.
     void RemapProvenance() {
         auto remap = [&](VarDef *&r) {
-            auto it = r ? vmap.find(r) : vmap.end();
-            if (it != vmap.end()) r = it->second;
+            if (!r) return;
+            if (auto it = vmap.find(r); it != vmap.end()) r = it->second;
+            else if (auto o = outer.find(r); o != outer.end()) r = o->second;
         };
         for (auto &kv : vmap) {
             auto nv = kv.second;
@@ -855,17 +908,25 @@ inline Node *Optimizer::TryInline(Call *c) {
     auto K = c->spec;
     auto &info = inlineinfo[K];
     if (!K->live || !K->body) return nullptr;
-    auto ncuhere = loopdepth > 0 && !colddepth ? ncu * LOOPNCU : ncu;
-    // An `inline fn` passes the size rules wherever inlining is on.
-    auto small = (K->sf->isinline && nc > 0) || info.nodecount < nc || info.nodecount * K->uses < ncuhere;
+    auto ncuhere = !loopnodes.empty() && !colddepth ? ncu * LOOPNCU : ncu;
+    // An `inline fn` passes the size rules wherever inlining is on, and so
+    // does every call in a simd for body (§11.3); such a call Goose cannot
+    // inline itself is the C compiler's to inline.
+    auto forced = simddepth > 0;
+    auto small = forced || (K->sf->isinline && nc > 0) || info.nodecount < nc ||
+                 info.nodecount * K->uses < ncuhere;
+    auto leave = [&]() {
+        if (forced) K->cinline = true;
+        return nullptr;
+    };
     if (info.noinline) {
         // Goose would inline it here but cannot: let the C compiler do it.
         if (info.c_inlinable && small && !K->outofline) K->cinline = true;
-        return nullptr;
+        return leave();
     }
     // Never into a recursive cycle: the inlined body's locals would become
     // the cycle function's own, upsetting the §7.8 stack-assignment rule.
-    if (curspec && (curspec->incycle || curspec->sf->isrec)) return nullptr;
+    if (curspec && (curspec->incycle || curspec->sf->isrec)) return leave();
     if (!small && K->uses == 1 && colddepth > 0) {
         K->outofline = true;
         return nullptr;
@@ -874,13 +935,25 @@ inline Node *Optimizer::TryInline(Call *c) {
     // The body's blocks would open `depth` deep. Past the limit the call
     // stays, and a chain of single-use functions folds into one body per
     // MAXNEST levels rather than one as deep as the chain.
-    if (depth + info.nest > MAXNEST) return nullptr;
+    if (depth + info.nest > MAXNEST) return leave();
     // A global initializer's locals belong to no specialization, so its
-    // copies could not be told from the variables they replace.
-    if (info.nestedcalls && !curspec) return nullptr;
+    // copies could not be told from the variables they replace. Nor is
+    // there a function there for the chunks of a fork to be a part of: a
+    // par for's, or those of a loop with a float reduction, in the body as
+    // it is now, with what was inlined into it.
+    if (!curspec) {
+        auto forks = false;
+        function<void(Node *)> find = [&](Node *n) {
+            if (!n || forks) return;
+            if (auto fl = Is<ForLoop>(n)) forks = fl->Outlined();
+            RunChildren(n, find);
+        };
+        find(K->body);
+        if (info.nestedcalls || forks) return leave();
+    }
     auto argnodes = c->ValueArgNodes();
-    if (argnodes.size() != K->params.size()) return nullptr;
-    if (!small && deferonce && branchdepth > 0 && loopdepth == 0) {
+    if (argnodes.size() != K->params.size()) return leave();
+    if (!small && deferonce && branchdepth > 0 && loopnodes.empty()) {
         deferred.push_back(K);
         return nullptr;
     }
@@ -896,6 +969,7 @@ inline Node *Optimizer::TryInline(Call *c) {
         }
     }
     auto body = inl.CpBlock(K->body);
+    RequireAt(body->stmts, c->line, argnodes);
     body->stmts.insert(body->stmts.begin(), decls.begin(), decls.end());
     auto ib = ast.New<InlineBlock>(c->line, K->sf, K, body);
     ib->exprtype = c->exprtype;
@@ -970,14 +1044,18 @@ inline Node *Optimizer::TryInline(Call *c) {
     // its other mode. Unwrapping a numeric tail without that conversion would
     // lose it: codegen takes an operator's type from the operand's exprtype,
     // so `narrow_u8() + wide` would compute at u8 after inlining.
+    auto unwrap = [&](Node *v) -> Node * {
+        if (K->sf->checkfree && NeedsCheckfreeScope(v)) return ib;
+        return RestoreType(v, c->exprtype);
+    };
     if (body->stmts.empty() && body->tail && !ReturnsTo(body->tail, K->sf))
-        if (auto v = RestoreType(body->tail, c->exprtype)) return v;
+        if (auto v = unwrap(body->tail)) return v;
     if (body->stmts.empty() && !body->tail) return EmptyBlock(c);
     if (body->stmts.size() == 1 && !body->tail) {
         if (auto r = Is<Return>(body->stmts[0]); r && r->target == K->sf) {
             if (r->vals.empty()) return EmptyBlock(c);
             if (r->vals.size() == 1 && !ReturnsTo(r->vals[0], K->sf))
-                if (auto v = RestoreType(r->vals[0], c->exprtype)) return v;
+                if (auto v = unwrap(r->vals[0])) return v;
         }
     }
     return ib;
@@ -1034,6 +1112,7 @@ inline Node *Ident::Cp1(Inliner &inl) const {
     }
     auto c = inl.ast.New<Ident>(line, name, ns);
     c->vdef = inl.Remap(vdef);
+    c->genericint = genericint;
     c->fnref = fnref;
     c->linearmove = linearmove;
     return c;
@@ -1090,6 +1169,9 @@ inline Node *Call::Cp1(Inliner &inl) const {
     c->dispatcharg = dispatcharg;
     c->builtin = builtin;
     c->poolcheck = poolcheck;
+    c->ownedchunk = ownedchunk;
+    c->nobc = nobc;   // Of a clause's check a loop's head restates (TailRecursion).
+    c->req = req;
     c->qtype = qtype;
     c->shaderblob = shaderblob;
     c->rettypes = rettypes;
@@ -1185,7 +1267,10 @@ inline Node *ForLoop::Cp1(Inliner &inl) const {
     c->iterkind = iterkind;
     c->coroctr = inl.Remap(coroctr);
     c->coroend = inl.Remap(coroend);
+    c->coroindex = inl.Remap(coroindex);
     c->suspends = suspends;
+    c->par = par;
+    for (auto &[v, op] : reductions) c->reductions.push_back({ inl.Remap(v), op });
     return c;
 }
 
@@ -1209,6 +1294,7 @@ inline Node *Break::Cp1(Inliner &inl) const {
 inline Node *VarDecl::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<VarDecl>(line, isvar);
     c->isconst = isconst;
+    c->isreduce = isreduce;
     c->reusable = reusable;
     c->isglobal = isglobal;
     c->byref = byref;
@@ -1224,6 +1310,7 @@ inline Node *VarDecl::Cp1(Inliner &inl) const {
 inline Node *Assign::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<Assign>(line, op, inl.Cp(lval), inl.Cp(rhs));
     c->pointee = pointee;
+    c->coroold = inl.Remap(coroold);
     return c;
 }
 
@@ -1269,6 +1356,12 @@ inline Node *Defer::Opt(Optimizer &o) {
 inline Node *FnDecl::Opt(Optimizer &) { return this; }   // Inert statement.
 
 inline Node *Ident::Opt(Optimizer &o) {
+    if (genericint) {
+        auto n = o.ast.New<IntLit>(line, *genericint);
+        n->fixedtype = exprtype;
+        n->exprtype = exprtype;
+        return n;
+    }
     if (vdef) {
         auto it = o.consts.find(vdef);
         if (it != o.consts.end()) {
@@ -1285,17 +1378,13 @@ inline Node *Unary::Opt(Optimizer &o) {
     // is the slot the result lands in, which can be wider.
     switch (op) {
         case T_MINUS:
+            // NumericUnary admits just one unsigned operand, the
+            // constant 2^63, whose negation is exactly i64.min.
+            if (auto t = Optimizer::IntTypeOf(child); t && t->intstorage == IS_U64)
+                return o.NewInt(this, INT64_MIN);
             if (auto i = Is<IntLit>(child)) {
                 auto t = Optimizer::IntTypeOf(child);
                 if (!t) break;
-                // The literal 2^63 carries i64.min's bits and is the one u64
-                // constant the checker lets `-` take: its negation is i64.min
-                // exactly. Any other negation that leaves the type overflows;
-                // the runtime decides.
-                if (i->uns) {
-                    if (i->val != INT64_MIN) break;
-                    return o.NewInt(this, INT64_MIN);
-                }
                 if (i->val == INT64_MIN || !FitsIntStorage(-i->val, false, t->intstorage))
                     break;
                 return o.NewInt(this, -i->val);
@@ -1435,7 +1524,10 @@ inline Node *Call::Opt(Optimizer &o) {
     if (defaultinit) defaultinit = o.Opt(defaultinit);
     if (builtin == B_ASSERT) {
         if (auto b = Is<BoolLit>(FirstArg()); b && b->val) {
+            // A constant clause still counts at each call of this specialization.
+            if (req && !req->call.line) return this;
             o.folded++;
+            if (req) o.ast.foldedreqs.push_back(req);
             return o.EmptyBlock(this);
         }
     }
@@ -1499,7 +1591,7 @@ inline Node *AsCast::Opt(Optimizer &o) {
         }
         return this;
     }
-    if (!tt->ix && Optimizer::SameType(child->exprtype, tt) && Optimizer::SameType(exprtype, tt)) {
+    if (Optimizer::SameType(child->exprtype, tt) && Optimizer::SameType(exprtype, tt)) {
         o.folded++;
         return child;
     }
@@ -1621,37 +1713,32 @@ inline Node *EarlyBlock::Opt(Optimizer &o) {
 }
 
 inline Node *While::Opt(Optimizer &o) {
-    o.loopdepth++;
     o.loopnodes.push_back(this);
     cond = o.OptIn(this, cond);
     if (auto b = Is<BoolLit>(cond); b && !b->val) {
         o.loopnodes.pop_back();
-        o.loopdepth--;
         o.folded++;
         return o.EmptyBlock(this);
     }
     o.OptBlock(body);
     o.loopnodes.pop_back();
-    o.loopdepth--;
     return this;
 }
 
 inline Node *LoopExpr::Opt(Optimizer &o) {
-    o.loopdepth++;
     o.loopnodes.push_back(this);
     o.OptBlock(body);
     o.loopnodes.pop_back();
-    o.loopdepth--;
     return this;
 }
 
 inline Node *ForLoop::Opt(Optimizer &o) {
     iter = o.OptViewed(iter);
-    o.loopdepth++;
+    if (par & PF_SIMD) o.simddepth++;
     o.loopnodes.push_back(this);
     o.OptBlock(body);
     o.loopnodes.pop_back();
-    o.loopdepth--;
+    if (par & PF_SIMD) o.simddepth--;
     return this;
 }
 
