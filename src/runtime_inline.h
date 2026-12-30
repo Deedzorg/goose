@@ -492,6 +492,21 @@ R"GSRT(/* Whether level lv is built above the baseline, and whether a function h
 #else
 #define GS_INDEP_LOOP
 #endif
+/* C compiler bug workaround [msvc-dead-loop-guard] (test/cc_bugs/README.md).
+   DO NOT REMOVE, and do not take it for a leftover: it does nothing for the
+   program, but without it cl up to 19.51 stops with an internal error (C1001)
+   on correct C.
+   GS_MSVC_BUG_LOOP_END stands between two loops in a row that run the same
+   number of times. For such two cl makes one test of whether they run at all,
+   and stops where nothing uses what the first one computed. The barrier
+   compiles to nothing, but keeps the loops from being in a row. */
+#if defined(_MSC_VER) && _MSC_VER < 1952 && !defined(__clang__)
+void _WriteBarrier(void);
+#pragma intrinsic(_WriteBarrier)
+#define GS_MSVC_BUG_LOOP_END _WriteBarrier();
+#else
+#define GS_MSVC_BUG_LOOP_END
+#endif
 
 )GSRT"
 R"GSRT(#if GS_SIMD >= 1
@@ -996,6 +1011,26 @@ R"GSRT(#define gs_add_u64(a, b) ((uint64_t)((uint64_t)(a) + (uint64_t)(b)))
 R"GSRT(#endif  /* GS_DEBUG */
 
 )GSRT"
+R"GSRT(/* C compiler bug workaround [msvc-shifted-one-guard] (test/cc_bugs/README.md).
+   DO NOT SIMPLIFY to a gs_shl_* or a plain `<<`: cl 19.51 then silently
+   computes wrong results.
+   GS_MSVC_BUG_SHL(T, SFX, a, n) is gs_shl_SFX(a, n), of type T, for a shift by
+   anything but a literal. In a loop whose condition compares `1 << i`, cl
+   19.51 keeps the shifted value in a register that it doubles each time
+   around, and the test of whether the loop runs at all reads that register
+   before it is set to 1, so the loop may end at once. It takes `1 << i` for
+   that also where the 1 comes out of an inlined call. The intrinsic is the
+   same shl instruction, but is not one of the shifts cl does that to. */
+#if defined(_MSC_VER) && _MSC_VER == 1951 && defined(_M_X64) && !defined(__clang__)
+unsigned __int64 __ll_lshift(unsigned __int64, int);
+#pragma intrinsic(__ll_lshift)
+#define GS_MSVC_BUG_SHL(T, SFX, a, n) \
+    ((T)__ll_lshift((uint64_t)(a), (int)((n) & (int64_t)(sizeof(T) * 8 - 1))))
+#else
+#define GS_MSVC_BUG_SHL(T, SFX, a, n) gs_shl_##SFX(a, n)
+#endif
+
+)GSRT"
 R"GSRT(/* Unsigned division by a divisor a loop does not change, in libdivide's
    form: computed once before the loop (gs_divu_gen), x / d is then the high
    half of a product, adjusted where GS_DIVU_ADD is in `more` and shifted
@@ -1233,6 +1268,16 @@ R"GSRT(   The other implementation is x86 intrinsics (runtime_lanes.h, which the
 #if GS_DEBUG || defined(__TINYC__) || !(defined(__clang__) || defined(__GNUC__) || GS_SPMD_INTRIN)
 #undef GS_SPMD
 #define GS_SPMD 0
+#endif
+
+)GSRT"
+R"GSRT(/* Clang, whose own vectorizer is as good as the lanes at a sum, a minimum or
+   a count of whole numbers over code without a loop: it keeps those
+   (Spmd::When). */
+#if defined(__clang__)
+#define GS_SPMD_CLANG 1
+#else
+#define GS_SPMD_CLANG 0
 #endif
 
 )GSRT"
@@ -1976,7 +2021,7 @@ R"GSRT(/* ----------------------------------------------------------------------
    runtime's (runtime_impl.h). */
 
 )GSRT"
-R"GSRT(typedef struct {
+R"GSRT(typedef struct gs_stack {
     uint8_t *top;
 } gs_stack;
 
@@ -2022,7 +2067,7 @@ GS_API void gs_rt_stop(void);
 R"GSRT(/* ---------------------------------------------------------------------------
    Dynamic externs (§7.10): the shared libraries the program's extern blocks
    name, and the functions it calls through them, bound by name as the
-   program starts (docs/design/dynamic_externs.md). */
+   program starts. */
 
 )GSRT"
 R"GSRT(/* A library: the name its block gives and, where the sidecar spells it for
@@ -2365,7 +2410,7 @@ R"GSRT(static int64_t gs_zig_write(uint8_t *p, int64_t v) {
 
 )GSRT"
 R"GSRT(/* ---------------------------------------------------------------------------
-   Verified loading (docs/design/serialization.md): what the generated
+   Verified loading (docs/implementation.md 6.9): what the generated
    gs_verify_<T> walkers are built from. The bytes are untrusted until the
    walk finishes, so every read here is bounded by the image end and reports
    a malformed encoding instead of running past it. */
@@ -2415,7 +2460,7 @@ R"GSRT(/* Element starts, one bit per image byte: the framing pass sets them and
 #define GS_BM_MAX ((int64_t)(GS_STACK_RESERVE))
 
 )GSRT"
-R"GSRT(/* An image is little-endian by definition (serialization.md 7), which every
+R"GSRT(/* An image is little-endian by definition (implementation.md 6.9), which every
    target this compiles for is. The test is a constant to any optimizer; it is
    here so that a big-endian host fails loudly instead of writing bytes that
    only it can read back. */
@@ -3071,7 +3116,7 @@ R"GSRT(static void gs_regions_init(void) {
 }
 
 )GSRT"
-R"GSRT(#ifdef __linux__
+R"GSRT(#if defined(__linux__) || defined(__FTLC__)
 /* pthread.h declares it only under _GNU_SOURCE, which would have to come
    before every system header a file includes. */
 int pthread_getattr_np(pthread_t, pthread_attr_t *);
@@ -3099,7 +3144,7 @@ static void gs_native_stack_init(void) {
     #if defined(__APPLE__)
         hi = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
         lo = hi - pthread_get_stacksize_np(pthread_self());
-    #elif defined(__linux__)
+    #elif defined(__linux__) || defined(__FTLC__)
         pthread_attr_t attr;
         void *base;
         size_t size;
@@ -5100,9 +5145,10 @@ static int64_t gs_os_threads(void) {
 #endif
 /* The CPUs the process may run on, which taskset or a cgroup cpuset can make
    fewer than the machine has. Linux asks the system call itself: glibc
-   declares sched_getaffinity and CPU_COUNT only under _GNU_SOURCE. */
+   declares sched_getaffinity and CPU_COUNT only under _GNU_SOURCE. ftlc's
+   headers do not number that call. */
 static int64_t gs_os_threads(void) {
-    #ifdef __linux__
+    #ifdef SYS_sched_getaffinity
         unsigned long mask[1024 / (8 * sizeof(unsigned long))];
         long len = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
         if (len > 0) {
@@ -7047,7 +7093,8 @@ static int gs_os_resource_native(gs_os_char *buf) {
         if (n >= (size_t)GS_OS_PATH_MAX) { free(resolved); return 0; }
         memcpy(path, resolved, n + 1);
         free(resolved);
-    #elif defined(__linux__)
+    #elif defined(__linux__) || defined(__FTLC__)
+        /* ftlc's C library answers this path on every system. */
         ssize_t count = readlink("/proc/self/exe", path, (size_t)GS_OS_PATH_MAX);
         if (count <= 0 || (size_t)count >= (size_t)GS_OS_PATH_MAX) return 0;
         n = (size_t)count;
@@ -8089,7 +8136,7 @@ R"GSRT(#include <stdint.h>
 #include <string.h>
 
 )GSRT"
-R"GSRT(typedef struct {
+R"GSRT(typedef struct gs_stack {
     uint8_t *top;
 } gs_stack;
 
@@ -8290,7 +8337,7 @@ R"GSRT(   - A program with no lowered simd for gets none of it. The compiler
 )GSRT"
 R"GSRT(   Having the compiler emit only the operations a program's loops use
    would remove the first three costs and move this generator into it;
-   docs/design/child_threads.md, section 8, has that as an open item.
+   docs/design/child_threads.md has that as an open item.
 
 )GSRT"
 R"GSRT(   A vector is the registers its lanes fill, the low part of one 128-bit

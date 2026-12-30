@@ -18,6 +18,7 @@
 #include "typecheck_exprs.h"
 #include "typecheck_expansion.h"
 #include "typecheck_flow.h"
+#include "typecheck_fill.h"
 #include "typecheck_linear.h"
 #include "typecheck_coro.h"
 #include "typecheck_calls.h"
@@ -30,6 +31,7 @@
 #include "optimize_reassoc.h"
 #include "bce.h"
 #include "loopdep.h"
+#include "codegen_deadloops.h"
 #include "codegen.h"
 #include "codegen_types.h"
 #include "codegen_frames.h"
@@ -52,6 +54,7 @@
 #include "buildfile.h"
 #include "json.h"
 #include "claims.h"
+#include "claims_since.h"
 #include "codegen_debugmap.h"
 #include "toolchain.h"
 #include "builtin.h"
@@ -173,7 +176,7 @@ vector<string> StdlibDirs(const string &stdlibdir, const string &exe) {
 }
 
 // A package the root file declared with `import name from "source";`
-// (docs/design/packages.md §4.3).
+// (spec §11.1).
 struct DeclaredPackage {
     PackageSource source;
     int pkg = 0;             // Its index in Ast::packages.
@@ -205,7 +208,7 @@ static Diagnostic ImportDiagnostic(const string &file, const Import &imp, const 
 // declared; then in the standard library. `import .a.b;` resolves relative to
 // the importing file's directory. `import name from "source";` declares a
 // package in the root file and is a requirement anywhere else, which the
-// root's declaration must satisfy (docs/design/packages.md §4.3). A file's
+// root's declaration must satisfy (spec §11.1). A file's
 // text comes from `sources` where that has it (SourceProvider, utils.h),
 // else from disk. `exedir` is the compiler's directory, where a release
 // keeps the packages compiled into it. An import that fails is reported
@@ -845,6 +848,9 @@ R"(  --stats               Print what the compile did: the declarations parsed,
                         abort, its effects, and which loops have independent
                         iterations.
   --claims-json         The same as JSON.
+  --claims-since file   Compare with an earlier report of --claims-json: what
+                        was proven then and is not now, and what a function
+                        may do now that it could not.
   --simd-report         Report how each simd for was lowered to lanes, or why not.
   --specs               Print the specializations of each function.
 )";
@@ -915,7 +921,7 @@ Options:
   -O0, -O1, -O2         Inlining level (default -O2; -O0 with -g).
 )", DEBUGOPTION, COMPILEOPTIONS,
 R"(  --cc name|path        The C compiler for packages' native parts: msvc,
-                        clang-cl, clang, gcc, cc or a path (or GOOSE_CC).
+                        clang-cl, clang, gcc, ftlc, cc or a path (or GOOSE_CC).
   -v                    Print each command that builds a native part, and
                         what it prints.
 )");
@@ -937,8 +943,8 @@ Options:
                         in a debugger: #line directives, no inlining unless an
                         -O is given, and a debug map beside the C.
 )", COMPILEOPTIONS,
-R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, cc or a
-                        path (or GOOSE_CC; by default the first one found).
+R"(  --cc name|path        The C compiler: msvc, clang-cl, clang, gcc, ftlc, cc or
+                        a path (or GOOSE_CC; by default the first one found).
   --standalone          Compile the runtime into the program rather than link
                         the runtime object built once per C compiler.
   --split N             Compile generated C as up to N parallel units before
@@ -1033,7 +1039,7 @@ modules compiled into goose. Exits with 1 when there is no C compiler.
 
 Options:
   --cc name|path        Look for this C compiler: msvc, clang-cl, clang, gcc,
-                        cc or a path (or GOOSE_CC).
+                        ftlc, cc or a path (or GOOSE_CC).
   --json                Report as JSON.
   --refresh             Set up Visual Studio's environment again rather than
                         take the one kept from last time.
@@ -1651,6 +1657,7 @@ int Main(int argc, char **argv) {
     auto reverseindep = false;
     auto simdreport = false;
     auto claims = false, claimsjson = false;
+    string claimssince;
     // --simd: the instruction-set level the program is built for and the
     // highest it has versions for (ParseSimdLevels).
     auto simdmin = 0, simdmax = 2;
@@ -1725,6 +1732,13 @@ int Main(int argc, char **argv) {
         else if (arg == "--simd-report") simdreport = true;
         else if (arg == "--claims") claims = true;
         else if (arg == "--claims-json") claims = claimsjson = true;
+        else if (arg == "--claims-since") {
+            if (i + 1 >= argc || !*argv[i + 1]) {
+                fprintf(stderr, "--claims-since takes a file that --claims-json wrote\n");
+                return 1;
+            }
+            claimssince = argv[++i];
+        }
         else if (arg == "--simd") {
             if (i + 1 >= argc || !ParseSimdLevels(argv[i + 1], simdmin, simdmax)) {
                 fprintf(stderr, "--simd takes sse2, avx2, avx512 or native, with a + after it for "
@@ -1993,21 +2007,20 @@ int Main(int argc, char **argv) {
             return 0;
         }
         astp = make_unique<Ast>();
-        auto &ast = *astp;
-        if ((!outfile.empty() && !nocgen) || !dumpfile.empty()) ast.embeddedinputs = make_unique<set<string>>();
-        if (jsondiag) ast.sink = [&](const Diagnostic &d) { found.push_back(d); };
+        if ((!outfile.empty() && !nocgen) || !dumpfile.empty()) astp->embeddedinputs = make_unique<set<string>>();
+        if (jsondiag) astp->sink = [&](const Diagnostic &d) { found.push_back(d); };
         auto stdlibdirs = StdlibDirs(stdlibdir, exe);
         SourceProvider sources;
         if (!docmodule.empty())
             sources = [&](const string &path) -> const string * {
                 return path == filename ? &docsource : nullptr;
             };
-        ParseProgram(ast, filename, stdlibdirs, DirOf(exe), sources);
+        ParseProgram(*astp, filename, stdlibdirs, DirOf(exe), sources);
         // The parser reported what it recovered from as it went; nothing
         // further is asked of a program with a syntax error.
-        if (!ast.errors.empty()) return 1;
+        if (!astp->errors.empty()) return 1;
         if (verb == "doc") {
-            auto s = DescribeApi(ast, docname, docmodule.empty() ? 0 : 1,
+            auto s = DescribeApi(*astp, docname, docmodule.empty() ? 0 : 1,
                                  !docmodule.empty());
             if (!docname.empty() && s.empty())
                 throw CompileError { cat("no declaration named ", docname, " in ",
@@ -2018,7 +2031,7 @@ int Main(int argc, char **argv) {
         }
         if (dumpdocs) {
             string s;
-            DumpDocs(ast, s);
+            DumpDocs(*astp, s);
             fputs(s.c_str(), stdout);
             return 0;
         }
@@ -2027,7 +2040,7 @@ int Main(int argc, char **argv) {
             // so parse-only test files can roundtrip, and every name shows
             // as written.
             string s;
-            ast.Dump(s);
+            astp->Dump(s);
             fputs(s.c_str(), stdout);
             return 0;
         }
@@ -2043,26 +2056,28 @@ int Main(int argc, char **argv) {
             outputs = { { "C output", outfile }, { "--header", headername },
                         { "debug map", mapfile }, { "--depfile", depfile } };
             if (verb == "build")
-                outputs.emplace_back("build output", BuildOutput(filename, buildopts, ast.packages[0].output));
+                outputs.emplace_back("build output", BuildOutput(filename, buildopts, astp->packages[0].output));
         }
         // The dump as --dump prints it, taken before resolution. The checker
         // discovers embedded inputs that the dump must leave intact.
         string dumped;
-        if (roundtrip || !dumpfile.empty()) ast.Dump(dumped);
+        if (roundtrip || !dumpfile.empty()) astp->Dump(dumped);
         if (!dumpfile.empty()) outputs.emplace_back("--dump-file", dumpfile);
         auto prepareoutputs = [&] {
-            CheckOutputs(ast, includes, outputs);
+            CheckOutputs(*astp, includes, outputs);
             if (!dryrun && !dumpfile.empty() && !WriteFileChecked(dumpfile, dumped))
                 throw CompileError { cat("cannot write dump file: ", dumpfile) };
         };
-        ResolveTypeNames(ast);
+        // Ahead of the work, for a path that is wrong.
+        auto earlier = claimssince.empty() ? Json() : LoadClaims(claimssince);
+        ResolveTypeNames(*astp);
         // As after the parse, which an unknown type name is part of.
-        if (!ast.errors.empty()) return 1;
+        if (!astp->errors.empty()) return 1;
         // With --stats, printed by every run that gets this far, so that one
         // which goes on to fail says by itself which side of resolution it
         // failed on.
         if (stats) fprintf(msgs, "parsed ok: %d top-level declarations, %d file(s)\n",
-                (int)ast.topdecls.size(), (int)ast.sources.size());
+                (int)astp->topdecls.size(), (int)astp->sources.size());
         // After resolution, so that a program that does not resolve fails as
         // it would without --roundtrip.
         if (roundtrip) {
@@ -2074,14 +2089,15 @@ int Main(int argc, char **argv) {
             prepareoutputs();
             return 0;
         }
-        TypeCheckProgram(ast, library, nocgen);
+        auto &ast = TypeCheckProgram(astp, library, nocgen);
         // A split build knows its full set of output paths only after
         // code generation has grouped the specializations into units.
         if (splitn == 1 || !ast.errors.empty()) prepareoutputs();
         // The checker reported the errors it went on past, root by root.
         if (!ast.errors.empty()) return 1;
         if (optlevel < 0) optlevel = debuginfo ? 0 : DEFAULTOPTLEVEL;
-        if (!nobce) BCE::RefuteAll(ast);
+        map<FnSpec *, BCE::Effects> written;
+        if (!nobce) written = BCE::RefuteAll(ast);
         Optimizer opt(ast, optlevel);
         if (specs) {
             string s;
@@ -2095,22 +2111,30 @@ int Main(int argc, char **argv) {
                 (int)ast.enuminsts.size(), optlevel, opt.inlined, opt.basecases,
                 opt.folded, opt.propagated, opt.tailloops, opt.reassociated);
         BCE bce(ast);
-        bce.explain = claims && !nobce;
+        auto reports = claims || !claimssince.empty();
+        bce.explain = reports && !nobce;
+        bce.written = std::move(written);
         if (!nobce) {
             bce.RunAll();
             if (stats) fprintf(msgs, "bce: elided %d/%d index and %d/%d slice checks, "
                     "%d/%d other checks\n",
                     bce.idxelided, bce.idxtotal, bce.slelided, bce.sltotal,
                     bce.abelided, bce.abtotal);
-            if (!bce.claimfails.empty()) throw bce.ClaimError();
+            // Beside what the generated C aborts on (RefuseAborts), where a
+            // function claims that nothing does.
+            if (!bce.claimfails.empty() && !bce.ClaimsNoAbort()) throw bce.ClaimError();
         } else {
-            for (auto sf : ast.functions)
-                // Not for the standard library's checkfree helpers, or every
-                // program that imports std would get the warning.
-                if (sf->checkfree && !sf->isnested && !ast.StdlibFile(sf->line.fileidx)) {
-                    ast.Warn(DiagLoc {}, "checkfree is not verified under --no-bce");
-                    break;
-                }
+            set<string_view> warned;
+            auto warn = [&](string_view claim) {
+                if (!claim.empty() && warned.insert(claim).second)
+                    ast.Warn(DiagLoc {}, cat(claim, " is not verified under --no-bce"));
+            };
+            for (auto sf : ast.functions) {
+                // Importing std alone should not trigger a warning.
+                if (ast.StdlibFile(sf->line.fileidx)) continue;
+                warn(sf->WrittenClaim());
+                if (sf->promise) warn("ensures");
+            }
         }
         // Per-line outcomes, for comparing two builds of the pass.
         if (bcelines)
@@ -2135,7 +2159,7 @@ int Main(int argc, char **argv) {
         }
         // The C backend decides which fixed values live on data stacks.
         // A check of an outlined loop needs its frame analysis but no C.
-        auto checkonly = nocgen && !stacks && !simdreport && !claims;
+        auto checkonly = nocgen && !stacks && !simdreport && !reports && !bce.ClaimsNoAbort();
         if (checkonly && !ast.hasoutlinedloops) return 0;
         // Sidecar headers share --include's position after generated types.
         // They belong to every loaded package, not just those with a native
@@ -2169,12 +2193,18 @@ int Main(int argc, char **argv) {
         auto watched = getenv("GOOSE_MEMORY_WATCH");
         auto livetops = jit && watched && *watched;
         CodeGen cg(ast, runtime_ext_text, norfcheck, library, shared,
-                   stackcfg.maxstacks, noelide, debuginfo, splitn > 1, simdreport, checkonly, claims,
-                   livetops);
+                   stackcfg.maxstacks, noelide, debuginfo, splitn > 1, simdreport, checkonly,
+                   reports || bce.ClaimsNoAbort(), livetops);
         if (checkonly) return 0;
-        if (claims) {
-            Claims report(ast, bce, cg.abortlines);
-            fputs((claimsjson ? report.JsonText() : report.Text()).c_str(), claimsout);
+        bce.RefuseAborts(cg.abortsites);
+        if (!bce.claimfails.empty()) throw bce.ClaimError();
+        if (reports) {
+            Claims report(ast, bce, cg.abortsites);
+            if (claims)
+                fputs((claimsjson ? report.JsonText(optlevel) : report.Text()).c_str(), claimsout);
+            // Beside a report, stdout is the report's.
+            if (!claimssince.empty())
+                fputs(ClaimsSince(report, earlier, optlevel).Text().c_str(), claims ? stderr : claimsout);
         }
         if (stacks) cg.StackReport(msgs, stackcfg);
         // The packages whose native parts the program needs, which a JIT

@@ -13,8 +13,9 @@
 
 This page explains how to turn a Goose program into an executable, how to
 use libraries that are not part of the compiler, and how to make such a
-library. The design behind this, and how the compiler implements it, are
-described in [design/packages.md](design/packages.md).
+library. How the compiler implements this is described in
+[implementation.md](implementation.md#1-pipeline), and what it does not cover
+yet in [design/packages.md](design/packages.md).
 
 ## 1. Running and building
 
@@ -92,6 +93,18 @@ use, and `--offline` disables network fetches. When a required tool is
 missing, the error reports which one (`git` to fetch, `cmake` for CMake
 packages, or a C compiler for native code). A pure Goose program needs none of
 them.
+
+To take Git packages with the project, fetch them into a cache under its root:
+
+```bash
+GOOSE_HOME="$PWD/vendor" goose fetch app.goose
+# Copy the project, including vendor/, then run from the new project root:
+GOOSE_HOME="$PWD/vendor" goose build --offline app.goose
+```
+
+A native build still needs a C compiler. For a pure Goose program, use
+`run --offline` instead to run without Git or a C compiler. Keep any path
+dependencies at their declared paths; `fetch` does not copy them.
 
 ## 3. A program with C of its own
 
