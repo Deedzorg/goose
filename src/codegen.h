@@ -357,17 +357,25 @@ struct CodeGen {
     }
     // The same where a release build has no check to fail.
     string DebugLocArgs(Line l) { return cat(LocFile(l), ", ", LocLine(l)); }
-    // Where a release build may abort, for the report on each function (Claims).
+    // Where a release build may abort, for the report on each function
+    // (Claims) and what abortfree functions run (BCE::RefuseAborts).
     bool reportaborts = false;
-    set<tuple<int, int, int, string_view, SFunction *>> abortlines;
+    vector<AbortSite> abortsites;
     void MayAbort(Line l, const char *kind = AB_OTHER) {
-        if (!reportaborts || !l.line) return;
-        // A field default lies outside the function using it. Keep the
-        // enclosing body for checks with no function at their source position.
-        auto within = curspec ? curspec->sf : nullptr;
-        for (auto it = cscopes.rbegin(); it != cscopes.rend(); ++it)
-            if (it->ibsf) { within = it->ibsf; break; }
-        abortlines.insert({ l.fileidx, l.line, l.col, kind, ast.InlineOwner(l, within) });
+        if (!reportaborts) return;
+        auto in = Bodies();
+        // The result helper's abort is at the coroutine's declaration.
+        // The check belongs to each call of result, including inlined ones.
+        if (kind == AB_ABORT && in.back() && in.back()->sf->iscororesult) return;
+        abortsites.push_back({ l, kind, std::move(in) });
+    }
+    // The body that the C at hand is of, and those inlined around it
+    // (AbortSite::in). The function of a `par for`'s body runs at its fork.
+    vector<FnSpec *> Bodies() {
+        vector<FnSpec *> in { curspec };
+        for (auto &pl : parloops) if (curspec && pl.spec == curspec) in = pl.within;
+        for (auto &sc : cscopes) if (sc.ib && !sc.left) in.push_back(sc.ib->spec);
+        return in;
     }
     // What a call at l hands a callee that takes its caller's location.
     string CallerLoc(Line l) {
@@ -576,7 +584,7 @@ struct CodeGen {
 
     // ------------------------------------------------------------------
     // The verifier from_bytes runs over an untrusted image
-    // (docs/design/serialization.md §5): a generated per-element-type
+    // (docs/implementation.md §6.9): a generated per-element-type
     // gs_verify_<mangle>(p, n, bm), the same walker shape as the size and
     // equality functions, returning the element count or -1.
 
@@ -716,6 +724,7 @@ struct CodeGen {
         FnSpec *owner = nullptr;    // The specialization the loop is written in.
         string thunk, env;          // C names: the thunk and the environment struct.
         bool declared = false;      // The struct, thunk and prototype are out.
+        vector<FnSpec *> within = {};   // Where the fork is (Bodies).
     };
     vector<ParLoop> parloops;
     unordered_map<const ForLoop *, size_t> parloopof;
@@ -866,7 +875,8 @@ struct CodeGen {
         // in this scope: an exit leaving it abandons their new contents and
         // empties those arrays (EmitAbandons) before any defer runs.
         vector<Abandon> abandons;
-        SFunction *ibsf = nullptr;            // SC_IB: which returns exit here.
+        const InlineBlock *ib = nullptr;      // SC_IB: whose returns exit here.
+        bool left = false;                    // By the exit being written (EmitExitRestores).
         string brklbl, cntlbl;
         bool usedbrk = false, usedcnt = false;
         Dst dst;                              // Break/IB value destination.
@@ -1179,7 +1189,7 @@ struct CodeGen {
     // Root parameters passed as their descriptor's members (SigParams), whose
     // body rebuilds the descriptor in a local of its own.
     set<const VarDef *> splitroots;
-    // The most members a root is passed as (docs/design/root_structs.md has
+    // The most members a root is passed as (docs/implementation.md §6.4 has
     // the measurements).
     static constexpr size_t maxsplitmembers = 8;
     void FindSplitRootParams();
@@ -1283,10 +1293,12 @@ struct CodeGen {
         ~FillScope() { for (auto n : added) cg.fillvalues.erase(n); }
     };
     string GenPure(Node *n);
-    string DivX(bool div, IntStorage s, const string &l, const string &r, Line line);
+    string DivX(bool div, IntStorage s, const string &l, const string &r, Line line, bool safediv);
+    static bool IntLiteralX(const string &x);
     static string DivQ(const string &ct, const string &q, const string &divisor);
+    static string ShlX(const string &ct, IntStorage s, const string &l, const string &n);
     string ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                  bool nonneg = false, string lx = "", string rx = "");
+                  bool nonneg = false, bool safediv = false, string lx = "", string rx = "");
     string IndexNullX(TypeExpr *t);
     void EmitIndexOptLimits(string &out);
     string IndexTypeCheck(const string &x, TypeExpr *t, Line ln);
@@ -1540,15 +1552,27 @@ struct CodeGen {
     // sits after the fallthrough restores rather than sharing them.
 
     // A Goose loop's scope, open around the C loop or loops that run its body
-    // (OpenLoop to CloseLoop): its index and top-caching region, and the
-    // divisors fixed for it.
-    struct OpenedLoop { int si = -1, loopid = -1; vector<string> divisors; };
+    // (OpenLoop to CloseLoop): its body, its index and top-caching region, and
+    // the divisors fixed for it.
+    struct OpenedLoop {
+        Block *body = nullptr;
+        int si = -1, loopid = -1;
+        vector<string> divisors;
+    };
     OpenedLoop OpenLoop(Block *bodyb, Node *cond, const vector<const VarDef *> &binders,
                         const Dst &d);
     void CloseLoop(const OpenedLoop &lp);
     void GenLoopBody(const function<void()> &condexit, Block *bodyb, Dst d,
                      const string &forhead = "", Node *cond = nullptr, size_t first = 0,
                      vector<const VarDef *> binders = {});
+    // C compiler bug workaround [msvc-dead-loop-guard] (test/cc_bugs/README.md):
+    // the loops and statements GS_MSVC_BUG_LOOP_END goes behind. DO NOT drop it
+    // or thin its places out: it does nothing for the program, but without it cl
+    // 19.51 stops with an internal error on correct C.
+    DeadLoops deadloops;
+    void MsvcBugLoopEnd(const Node *n) {
+        if (deadloops.apart.count(n)) L("GS_MSVC_BUG_LOOP_END");
+    }
     static bool StraightCode(Node *n);
     bool InStraightLoop();
     static bool CallsRecursive(Node *n);
@@ -1568,7 +1592,7 @@ struct CodeGen {
     // plain operator, the dividend's type, the divisor, and whether BCE found
     // a signed one to be of nonnegative operands (Binary::nonneg, which BCE
     // judges for no compound assignment).
-    struct Division { TType op; TypeExpr *t; Node *divisor; bool nonneg; };
+    struct Division { TType op; TypeExpr *t; Node *divisor; bool nonneg, safediv; };
     static bool AsDivision(Node *n, Division &dv);
     bool LoopDivisible(const Division &dv);
     static bool NarrowDivision(const Division &dv);
@@ -1659,7 +1683,7 @@ struct CodeGen {
     // lowered, and GOOSE_SPMD_GUARD=1 tests every arm of a varying `if` for a
     // lane before running it, the short ones included, to measure what that
     // costs.
-    bool spmdon = true, spmdreport = false, spmdguard = false, spmdgather = false;
+    bool spmdon = true, spmdreport = false, spmdguard = false, spmdgather = false, spmdlut16 = false;
     // GOOSE_SPMD_RANGES=0 computes every 64-bit integer of a lowered loop in
     // 64-bit lanes, whatever range bounds-check elimination recorded for it
     // (Ast::lanefacts). GOOSE_SPMD_RANGECHECK=1 tests those ranges while the
@@ -1668,6 +1692,10 @@ struct CodeGen {
     // loop alone (test/spmd_fuzz.py). GOOSE_SPMD_ENTRY=0 fails every loop's
     // entry test, so that the loop behind it runs.
     bool spmdranges = true, spmdcheck = false, spmdentry = true;
+    // GOOSE_SPMD_SUMS=1 runs a lowered loop with a reduction in lanes under
+    // every C compiler and at every width, those where they do not pay
+    // (Spmd::When) included.
+    bool spmdsums = false;
     // Emitting the vector loop of a lowered `simd for`: the scalar emitter's
     // own struct arithmetic there stays member by member (GenElemwiseInto).
     bool spmdbody = false;
@@ -1675,10 +1703,14 @@ struct CodeGen {
     // intrinsics implementation (runtime_lanes.h) after the runtime.
     bool spmdlowered = false;
     set<string> spmdnoted;
+    // In the body of a loop with a float reduction: writes what hands the
+    // first `n` of each gs_lane<k> over to the blocks they are of, a lane an
+    // iteration (EmitParBody).
+    function<void(const string &)> spmdtake;
     void SpmdNote(const ForLoop *f, const string &msg);
-    bool SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const string &lov, const string &hiv,
-                  bool fromzero, const function<void(const string &)> &scalar,
-                  const ArrView *seq = nullptr);
+    string SpmdLoop(ForLoop *f, TypeExpr *ct, const string &ctr, const string &lov, const string &hiv,
+                    bool fromzero, const function<void(const string &, const string &)> &scalar,
+                    const ArrView *seq = nullptr);
     void GenBodyCopy(Block *bodyb, int si, size_t first = 0);
     void GenBlocked(ForLoop *f, int k, const string &more, const string &step,
                     const function<void()> &bind, const string &cond, bool tail);
@@ -2013,6 +2045,7 @@ struct CodeGen {
         spmdreport = _spmdreport;
         reportaborts = _reportaborts;
         if (auto e = getenv("GOOSE_SPMD_REPORT")) spmdreport = spmdreport || (*e && *e != '0');
+        if (auto e = getenv("GOOSE_SPMD_SUMS")) spmdsums = *e && *e != '0';
         if (auto e = getenv("GOOSE_SPMD_GUARD")) spmdguard = *e && *e != '0';
         if (auto e = getenv("GOOSE_SPMD_RANGES")) spmdranges = *e != '0';
         if (auto e = getenv("GOOSE_SPMD_RANGECHECK")) spmdcheck = *e && *e != '0';
@@ -2049,6 +2082,7 @@ struct CodeGen {
             auto ret = SigRet(sp), params = SigParams(sp, false);
             Append(protos, FnLinkage(), FnAttrs(sp), ret, " ", sinfo[sp].cname, "(", params, ");\n");
         }
+        for (auto sp : livespecs) deadloops.Of(sp);
         for (auto sp : livespecs)
             if (!IsParBody(sp)) EmitSpec(sp);
         // The par for bodies the functions above forked (may be inside one
@@ -2102,7 +2136,7 @@ struct CodeGen {
         }
         // The shared libraries the dynamic externs bind from and the
         // pointers each symbol fills, which gs_program_init hands to
-        // gs_dl_bind (design/dynamic_externs.md §5). Only a used extern is
+        // gs_dl_bind (docs/implementation.md §6.6). Only a used extern is
         // bound, so a declared library no call reaches is never opened.
         auto dllibs = DlLibs();
         if (!dllibs.empty()) {
