@@ -52,6 +52,7 @@ add_executable(goose
     src/typecheck_types.h
     src/typecheck_exprs.h
     src/typecheck_flow.h
+    src/typecheck_fill.h
     src/typecheck_linear.h
     src/typecheck_calls.h
     src/typecheck_builtins.h
@@ -64,6 +65,8 @@ add_executable(goose
     src/bce.h
     src/loopdep.h
     src/claims.h
+    src/claims_since.h
+    src/codegen_deadloops.h
     src/codegen.h
     src/codegen_types.h
     src/codegen_frames.h
