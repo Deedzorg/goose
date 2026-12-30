@@ -780,9 +780,7 @@ inline void FnDecl::Dump(string &s, int ind) const {
         if (sf->dylib.empty()) s += "extern ";
     }
     if (sf->trusted) s += "trusted ";
-    // A nested function takes its enclosing function's checkfree.
-    if (sf->checkfree && !(sf->isnested && sf->outer && sf->outer->checkfree))
-        s += "checkfree ";
+    if (auto claim = sf->WrittenClaim(); !claim.empty()) s += cat(claim, " ");
     if (sf->issimd) s += "simd ";
     if (sf->isinline) s += "inline ";
     if (sf->isrec) s += "recursive ";
@@ -810,6 +808,7 @@ inline void FnDecl::Dump(string &s, int ind) const {
         s += " -> ";
         for (size_t i = 0; i < sf->rets.size(); i++) {
             if (i) s += ", ";
+            if (auto name = sf->ResultNameOf(i); !name.empty()) Append(s, name, ": ");
             sf->rets[i]->Dump(s);
         }
     }
@@ -824,6 +823,10 @@ inline void FnDecl::Dump(string &s, int ind) const {
     if (sf->clause) {
         s += " requires ";
         DumpOperand(s, sf->clause, ind);
+    }
+    if (sf->promise) {
+        s += " ensures ";
+        DumpOperand(s, sf->promise, ind);
     }
     if (sf->isextern) {
         if (sf->cname != sf->name) { s += " = "; EscapeString(s, sf->cname, '"'); }
