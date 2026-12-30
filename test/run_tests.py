@@ -550,11 +550,11 @@ class Runner:
 
     # --- running the compiler and what it built ---------------------------
 
-    def goose(self, *args):
+    def goose(self, *args, env=None):
         """The compiler under test, as (exit code, stdout, stderr). Both
         streams are captured rather than shown, so a failing step can print
         what happened without having to run the compiler a second time."""
-        return self.screened(args[-1], tc.run_capture(self.goose_argv(args)))
+        return self.screened(args[-1], tc.run_capture(self.goose_argv(args), env=env))
 
     def goose_argv(self, args):
         # Resource-bound regressions use the same runtime configuration
@@ -1603,7 +1603,7 @@ def main():
                     help="skip everything that needs a C compiler")
     ap.add_argument("--profile", choices=("baseline", "sanitize"), default="baseline",
                     help="baseline: native O0/O2; sanitize: Linux Clang ASan/UBSan at O1")
-    ap.add_argument("--cc", choices=("native", "clang", "gcc", "msvc"),
+    ap.add_argument("--cc", choices=("native", "clang", "gcc", "msvc", "ftlc"),
                     help="require this C toolchain instead of optional auto-discovery")
     ap.add_argument("--require-clang", action="store_true",
                     help="fail if the baseline's second C-front-end check is unavailable")
@@ -1879,7 +1879,30 @@ def main():
         else:
             r.ok(f"typecheck {f.name}")
 
-    deep = [r.task(call_chain_checks), r.task(call_chain_too_deep), r.task(shared_conditions)]
+    # Every inlined call names the array anew, and all those names have one
+    # length. A bounds query that visited each of them would take minutes here.
+    def named_array_calls():
+        f = deepdir / "named_array_calls.goose"
+        calls = "".join(f"    s += get(cells, i, {k % 13});\n" for k in range(500))
+        tc.write_text(f, "var cells: i64[>..] = [];\ntype Cell = u32 in cells;\n"
+                         "fn get(xs: i64[>..]&, i: Cell, k: i64) -> i64 {\n"
+                         "    if k > xs.len { return 0; }\n    return xs[i] + k;\n}\n"
+                         "fn main() {\n    for q in 9 { cells.push(q); }\n"
+                         "    let i = 7 as Cell;\n    var s = 0;\n" + calls +
+                         "    print(s);\n}\n")
+        try:
+            argv = r.goose_argv(("-O2", "--check", f))
+            code, out, err = r.screened(f, tc.run_capture(argv, timeout=30))
+        except subprocess.TimeoutExpired:
+            r.fail(f"typecheck {f.name}", "timed out relating one array's names")
+            return
+        if code:
+            r.fail(f"typecheck {f.name}", out + err)
+        else:
+            r.ok(f"typecheck {f.name}")
+
+    deep = [r.task(call_chain_checks), r.task(call_chain_too_deep), r.task(shared_conditions),
+            r.task(named_array_calls)]
     deep += [r.task(guard_runs_level, ol) for ol in (r.levels if cc else ())]
 
     # The fixtures' parse, roundtrip and typecheck runs, in batches by their
@@ -2103,7 +2126,9 @@ def main():
         try:
             report = json.loads(out)
             fns = {fn["name"]: fn for fn in report["functions"]}
-            good = (code == 0 and fns["total"]["wouldHold"] == ["checkfree"]
+            good = (code == 0 and fns["total"]["wouldHold"] == ["checkfree", "abortfree"]
+                    and fns["main"]["aborts"].count("coroutine resume") == 1
+                    and not fns["count"]["aborts"]
                     and fns["pick"]["checks"][0]["text"] == "items[at]"
                     and not fns["pick"]["checks"][0]["proven"]
                     and fns["mean"]["abortsInCalls"] == ["division by zero"]
@@ -2156,6 +2181,70 @@ fn main() { safe(Safe { n: 0 }); print(show(Item { n: 1 }, [1, 2])); }
             r.ok("claims across implicit format calls")
         else:
             r.fail("claims across implicit format calls", out + err)
+
+        # What an abortfree function would still have to lose, and one that
+        # was abortfree in an earlier report.
+        probe = gendir / "claims_abortfree.goose"
+        source = """abortfree fn half(n: i64) -> i64 { n / 2 }
+fn all(xs: i64[:], n: i64) -> i64 { if n < xs.len && n > 0 { xs[n] / n } else { 0 } }
+fn next() -> i64 { let xs = [1, 2]; let i = qget<i64>(); if i == 1 { xs[i] } else { 0 } }
+fn wrapped<F>(xs: i64[:]) -> i64 { if xs.len > 0 { xs[0] + F() } else { 0 } }
+fn main() {
+    qput(1); qput(2);
+    print(half(6), all([1, 2, 3], hardware_threads()), next(), wrapped([1, 2]) { qget<i64>() });
+}
+"""
+        tc.write_text(probe, source)
+        code, out, err = r.goose("check", "--claims-json", probe)
+        try:
+            report = json.loads(out)
+            fns = {fn["name"]: fn for fn in report["functions"]}
+            good = (code == 0 and fns["half"]["claims"] == ["abortfree"] and not fns["half"]["wouldHold"]
+                    and fns["all"]["wouldHold"] == ["checkfree", "abortfree"]
+                    and fns["next"]["wouldHold"] == ["checkfree"]
+                    and fns["wrapped"]["wouldHold"] == ["checkfree"]
+                    and not fns["wrapped"]["abortsInCalls"]
+                    and report["totals"]["couldBeAbortfree"] == 1)
+            old = gendir / "claims_abortfree.json"
+            tc.write_text(old, out)
+            tc.write_text(probe, source.replace("abortfree fn half", "checkfree fn half"))
+            code, out, err = r.goose("check", "--claims-since", old, probe)
+            good = good and code == 0 and "claims    no longer abortfree" in out
+        except (ValueError, KeyError):
+            good = False
+        if good:
+            r.ok("claims of abortfree")
+        else:
+            r.fail("claims of abortfree", out + err)
+
+        # A coroutine has one entry. Its result check belongs to the
+        # function reading the frame, even when both calls are inlined.
+        for level in ("-O0", "-O1", "-O2"):
+            code, out, err = r.goose("check", level, "--claims-json", HERE / "optimizer" / "abortfree_forms.goose")
+            try:
+                functions = json.loads(out)["functions"]
+                fns = {fn["name"]: fn for fn in functions}
+                good = (code == 0 and sum(fn["name"] == "evens" for fn in functions) == 1
+                        and not fns["evens"]["aborts"] and fns["finish"]["aborts"] == ["coroutine result"]
+                        and "coroutine result" in fns["main"]["abortsInCalls"])
+            except (ValueError, KeyError):
+                good = False
+            if good:
+                r.ok(f"claims of a coroutine and its result {level}")
+            else:
+                r.fail(f"claims of a coroutine and its result {level}", out + err)
+
+        # The inliner leaves a claim over all that it covered: what is refused
+        # is on the same lines at every level.
+        for f in sorted((HERE / "errors_tc").glob("abortfree_*.goose")):
+            refused = []
+            for level in ("-O0", "-O1", "-O2"):
+                code, out, err = r.goose("check", level, f)
+                refused.append(sorted(set(re.findall(r":(\d+): error: abortfree fn", err))))
+            if code == 1 and refused[0] and refused.count(refused[0]) == 3:
+                r.ok(f"{f.name} at each level")
+            else:
+                r.fail(f"{f.name}: refused at lines {refused} at -O0, -O1 and -O2", err)
 
         probe = gendir / "claims_unchecked.goose"
         tc.write_text(probe, """fn positive(n: i64) requires n > 0 { print(n); }
@@ -2243,6 +2332,308 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
             else:
                 r.fail(f"claims for inlined defaults {level}", out + err)
     r.show_task(claims_report)
+    # What an edited program lost against the report on it before.
+    def claims_since():
+        before = """import std;
+var log: i64[>..] = [];
+fn total(xs: i64[:]) -> i64 { var t = 0; for i in xs.len { t += xs[i]; } t }
+fn scale(to: distinct i64[:], from: i64[:]) {
+    if to.len != from.len { return; }
+    for i in to.len { to[i] = from[i] * 2; }
+}
+fn at(xs: i64[:], n: i64) -> i64 { if n >= 0 && n < xs.len { xs[n] } else { 0 } }
+fn at(xs: i64[:]) -> i64 { if xs.len > 2 { xs[2] } else { 0 } }
+fn pick(xs: i64[:], n: i64) -> i64 { xs[n] }
+fn entry(n: i64) -> i64 { if n >= 0 && n < log.len { log[n] } else { 0 } }
+fn grow(xs: i64[>..]&) { for i in 3 { xs.push(i); } }
+recursive fn count(n: i64) -> i64 { if n > 0 { count(n - 1) + 1 } else { 0 } }
+fn all(xs: i64[:]) -> i64 { count(total(xs)) + at(xs) + at(xs, 1) + pick(xs, total(xs) - 3) }
+recursive fn even(n: i64) -> bool { if n == 0 { return true; } odd(n - 1) }
+recursive fn odd(n: i64) -> bool { if n == 0 { return false; } even(n - 1) }
+fn third(n: i64) -> i64 { n / 3 }
+fn thirds(xs: i64[:]) -> i64 { var t = 0; each_rev(xs) { x => t += third(x); }; t }
+fn two(xs: i64[:], i: i64, j: i64) -> i64 {
+    if i < 0 || i >= xs.len { return 0; }
+    xs[i] + xs[j]
+}
+fn again(xs: i64[:], i: i64) -> i64 {
+    var t = 0;
+    if i >= 0 && i < xs.len { t += xs[i]; }
+    if t > 5 { t += xs[i]; }
+    t
+}
+let start = total([1, 2, 3]);
+let entry_at = if start < log.len && start >= 0 { log[start] } else { 0 };
+fn main() {
+    var a = [1, 2, 3]; let b = [4, 5, 6];
+    scale(a[..], b[..]);
+    grow(log);
+    print(all(log[..]), " ", entry(total(b[..])), " ", count(total(b[..])));
+    print(even(start), thirds(b[..]), two(b[..], start, entry_at), again(b[..], start), entry_at);
+}
+"""
+        after = before
+        for old, new in (("in xs.len { t += xs[i]; }", "in xs.len { t += xs[i + 1]; }"),   # One that was proven.
+                         ("to: distinct", "to:"),
+                         ("to[i] = from[i] * 2", "to[i] = to[0] + from[i]"),
+                         ("fn pick(xs: i64[:], n: i64) -> i64 { xs[n] }",   # One that stayed.
+                          "fn pick(xs: i64[:], k: i64) -> i64 { let n = k + 1; xs[k + 1] }"),
+                         ("xs.len > 2", "xs.len > 1"),                # The same text, proven before.
+                         ("if n >= 0 && n < log.len { log[n] } else { 0 }", "raw(n)"),
+                         ("fn grow(", "fn raw(n: i64) -> i64 { log[n] }\nfn grow("),   # A new function.
+                         ("xs.push(i); }", "xs.push(i); xs.pop(); }"),
+                         ("{ count(n - 1)", "{ print(n); count(n - 1)"),
+                         ("{ return false; }", "{ print(n); return false; }"),   # In a cycle of calls.
+                         ("n / 3", "30 / n"),                         # Reached through a library function.
+                         # One check more is proven, and one fewer.
+                         ("xs[i] + xs[j]", "xs[i + 1] + (if j >= 0 && j < xs.len { xs[j] } else { 0 })"),
+                         ("i >= 0 && i < xs.len {", "i >= 0 && i <= xs.len {"),   # The first of two alike.
+                         ("start < log.len", "start <= log.len")):
+            assert after.count(old) == 1, old
+            after = after.replace(old, new)
+        a, b, report = (gendir / n for n in ("claims_before.goose", "claims_after.goose", "claims_before.json"))
+        tc.write_text(a, before)
+        tc.write_text(b, after)
+        code, out, err = r.goose("check", "--claims-json", a)
+        want = (HERE / "expected" / "claims_since.txt").read_text()
+        nothing = ("nothing lost\nchecks that stay: +0 -0; functions that may abort: +0 -0; "
+                   "loops no longer independent: 0\n")
+        # Windows PowerShell writes UTF-16 for `>`.
+        for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+            report.write_text(out, encoding=encoding)
+            code, same, err = r.goose("check", "--claims-since", report, a)
+            if code != 0 or same != nothing:
+                r.fail(f"claims since itself, as {encoding}", same + err)
+                return
+        code, text, err = r.goose("check", "--claims-since", report, b)
+        text = re.sub(r"^(fn \S+  |    ).*claims_after\.goose:", r"\1claims_after.goose:", text, flags=re.M)
+        if code != 0 or text != want:
+            r.fail("claims since a report", text + err)
+        else:
+            r.ok("claims since a report")
+        # Nothing is lost to parameter names, order and nesting.
+        tc.write_text(a, """import std;
+var log: i64[>..] = [];
+fn put(to: i64[>..]&, n: i64) { to.push(n); log.push(n); }
+fn copy(to: distinct i64[:], from: i64[:]) { for i in min(to.len, from.len) { to[i] = from[i]; } }
+fn first(xs: i64[:], n: i64) -> i64 {
+    fn at(ys: i64[:], k: i64) -> i64 { if k >= 0 && k < ys.len { ys[k] } else { 0 } }
+    at(xs, n)
+}
+fn second(xs: i64[:], n: i64) -> i64 {
+    fn at(ys: i64[:], k: i64) -> i64 { ys[k] }
+    at(xs, n)
+}
+fn main() {
+    var a: i64[>..] = [];
+    put(a, 1); put(a, 2);
+    var b = [0, 0];
+    copy(b[..], a[..]);
+    print(first(b[..], a.len), second(b[..], a.len - 1));
+}
+""")
+        tc.write_text(b, """import std;
+fn main() {
+    var a: i64[>..] = [];
+    put(a, 1); put(a, 2);
+    var b = [0, 0];
+    copy(b[..], a[..]);
+    print(first(b[..], a.len), second(b[..], a.len - 1));
+}
+fn second(xs: i64[:], n: i64) -> i64 {
+    fn at(ys: i64[:], k: i64) -> i64 { ys[k] }
+    at(xs, n)
+}
+fn first(xs: i64[:], n: i64) -> i64 {
+    fn at(ys: i64[:], k: i64) -> i64 { if k >= 0 && k < ys.len { ys[k] } else { 0 } }
+    at(xs, n)
+}
+fn copy(dst: distinct i64[:], src: i64[:]) { for i in min(dst.len, src.len) { dst[i] = src[i]; } }
+fn put(out: i64[>..]&, n: i64) { out.push(n); log.push(n); }
+var log: i64[>..] = [];
+""")
+        code, out, err = r.goose("check", "--claims-json", a)
+        tc.write_text(report, out)
+        code, text, err = r.goose("check", "--claims-since", report, b)
+        if code != 0 or text != nothing:
+            r.fail("claims since a report, renamed and moved", text + err)
+        else:
+            r.ok("claims since a report, renamed and moved")
+        # Even a single replacement can be a write to another array.
+        source = """var old: i64[..4] = [];
+var backup: i64[..4] = [];
+export fn put(n: i64) { old.push(n); }
+fn main() { print(backup.len); }
+"""
+        tc.write_text(a, source)
+        code, out, err = r.goose("check", "--claims-json", a)
+        tc.write_text(report, out)
+        for name in ("backup", "journal"):
+            changed = source.split("\n", 1)[1] if name == "backup" else source
+            tc.write_text(b, changed.replace("old", name))
+            code, text, err = r.goose("check", "--claims-since", report, b)
+            if code != 0 or f"arrays    now grows {name}\n" not in text:
+                r.fail(f"claims since redirecting a global write to {name}", text + err)
+            else:
+                r.ok(f"claims since redirecting a global write to {name}")
+        # An array's growth is told of the function that has the push, also
+        # where the optimizer inlines every call of it. What `relay` does to
+        # its local array is more than the analysis can name.
+        source = """import std;
+var log: i64[>..] = [];
+fn put(n: i64) { print(n); }
+fn add(to: i64[>..]&, n: i64) { if n > 0 { print(n); } }
+fn relay(n: i64) { var s: u8[>..] = []; format_int(s, n, 2, 8, '0'); print(s); put(n); }
+fn main() { var a: i64[>..] = []; relay(1); add(a, 2); print(a.len, log.len); }
+"""
+        grown = source.replace("{ print(n); }\nfn add", "{ print(n); log.push(n); }\nfn add")
+        grown = grown.replace("n > 0 { print(n); }", "n > 0 { print(n); to.push(n); }")
+        for level, below in (("-O0", "relay"), ("-O2", "relay, main")):
+            tc.write_text(a, source)
+            tc.write_text(b, grown)
+            code, out, err = r.goose("check", level, "--claims-json", a)
+            tc.write_text(report, out)
+            code, text, err = r.goose("check", level, "--claims-since", report, b)
+            lines = [re.sub(r"^(fn \S+)  .*", r"\1", line) for line in text.splitlines() if line][:-1]
+            if code != 0 or lines != ["fn put", "  arrays    now grows log", "fn add", "  arrays    now grows to",
+                                      "by what they call or the blocks they run, now", f"  grows log: {below}"]:
+                r.fail(f"claims since an array grows in an inlined function {level}", text + err)
+            else:
+                r.ok(f"claims since an array grows in an inlined function {level}")
+        # Overloads can move past each other while their parameters are renamed.
+        main = "fn main() { print(foo(3 as i32), foo(4 as i64)); }\n"
+        tc.write_text(a, "abortfree fn foo(n: i64) -> i64 { n }\nfn foo(x: i32) -> i64 { x }\n" + main)
+        tc.write_text(b, "fn foo(c: i32) -> i64 { c }\nabortfree fn foo(d: i64) -> i64 { d }\n" + main)
+        code, out, err = r.goose("check", "--claims-json", a)
+        tc.write_text(report, out)
+        code, text, err = r.goose("check", "--claims-since", report, b)
+        if code != 0 or text != nothing:
+            r.fail("claims since reordering overloads", text + err)
+        else:
+            r.ok("claims since reordering overloads")
+        # A write that now goes to a global instead of a parameter, even
+        # when the global takes the parameter's name.
+        source = """var extra: i64[..4] = [];
+export fn put(xs: i64[..4]&, n: i64) { xs.push(n); }
+fn main() {}
+"""
+        tc.write_text(a, source)
+        code, out, err = r.goose("check", "--claims-json", a)
+        tc.write_text(report, out)
+        for name in ("extra", "xs"):
+            tc.write_text(b, source.replace("xs:", "dst:").replace("xs.push", "extra.push").replace("extra", name))
+            code, text, err = r.goose("check", "--claims-since", report, b)
+            if code != 0 or f"arrays    now grows {name}\n" not in text:
+                r.fail(f"claims since a write to a parameter, now to global {name}", text + err)
+            else:
+                r.ok(f"claims since a write to a parameter, now to global {name}")
+        # With a report of its own on stdout, the comparison is on stderr.
+        code, out, err = r.goose("check", "-O0", "--claims-json", "--claims-since", report, a)
+        if (code != 0 or json.loads(out)["options"] != "-O0" or
+                "note: the earlier report was made with -O2 and this one with -O0" not in err):
+            r.fail("claims since a report of other options", out + err)
+        else:
+            r.ok("claims since a report of other options")
+        for path, message in ((a, "not a report that --claims-json of this version made: "),
+                              (gendir / "no_such.json", "cannot read the earlier report: ")):
+            code, out, err = r.goose("check", "--claims-since", path, a)
+            if code != 1 or message not in err:
+                r.fail("claims since what is no report", out + err)
+                return
+        r.ok("claims since what is no report")
+    r.show_task(claims_since)
+    def claims_clauses():
+        probe = gendir / "claims_clauses.goose"
+        report = gendir / "claims_clauses.json"
+        pair = """fn pair(a: i64, b: i64) -> left: i64, right: i64
+    requires a > 0 && b >= 0 ensures left == a && right == b { return a, b; }
+fn main() { let l, r = pair(2, 3); print(l, r); }
+"""
+        tc.write_text(probe, pair)
+        code, out, err = r.goose("check", "--claims-json", probe)
+        try:
+            data = json.loads(out)
+            fn = data["functions"][0]
+            good = (code == 0 and fn["requires"]["normalized"] == "$p0 > 0 && $p1 >= 0"
+                    and fn["ensures"] == {"text": "left == a && right == b", "normalized": "$r0 == $p0 && $r1 == $p1"}
+                    and data["functions"][1]["ensures"] is None)
+        except (ValueError, TypeError, KeyError, IndexError):
+            good = False
+        if not good:
+            r.fail("clauses in claims JSON", out + err)
+            return
+        tc.write_text(report, out)
+        renamed = """fn pair(x: i64, y: i64) -> p: i64, q: i64
+    requires (x > 0) && (y >= 0) ensures p == x && q == y { return x, y; }
+fn main() { let l, r = pair(2, 3); print(l, r); }
+"""
+        changed = pair.replace("a > 0", "a >= 1").replace("left == a", "a == left")
+        reordered = pair.replace("a: i64, b: i64", "b: i64, a: i64")
+        removed = pair.replace("requires a > 0 && b >= 0 ensures left == a && right == b ", "")
+        for source, expected in (
+                (renamed, ("nothing lost",)),
+                (changed, ("requires  changed from a > 0 && b >= 0 to a >= 1 && b >= 0",
+                           "ensures   changed from left == a && right == b to a == left && right == b")),
+                (reordered, ("requires  bindings changed", "ensures   bindings changed")),
+                (removed, ("requires  removed a > 0 && b >= 0", "ensures   removed left == a && right == b"))):
+            tc.write_text(probe, source)
+            code, text, err = r.goose("check", "--claims-since", report, probe)
+            if code or not all(line in text for line in expected):
+                r.fail("claims since a clause edit", text + err)
+                return
+        code, out, err = r.goose("check", "--claims-json", probe)
+        tc.write_text(report, out)
+        tc.write_text(probe, pair)
+        code, out, err = r.goose("check", "--claims", "--claims-since", report, probe)
+        if (code or "ensures   left == a && right == b" not in out or "requires  added a > 0" not in err
+                or "ensures   added left == a" not in err):
+            r.fail("clauses added", out + err)
+            return
+        # A report that did not record clauses cannot tell what was added.
+        for fn in data["functions"] + [data["globals"]]:
+            for key in ("requires", "ensures", "waits", "waitsInCalls"):
+                fn.pop(key, None)
+        tc.write_text(report, json.dumps(data))
+        code, text, err = r.goose("check", "--claims-since", report, probe)
+        if code or "did not record clauses or waits" not in text or "nothing lost" not in text:
+            r.fail("claims since a report without clauses", text + err)
+        else:
+            r.ok("claims since a clause edit")
+    r.show_task(claims_clauses)
+    def claims_waits():
+        probe = gendir / "claims_waits.goose"
+        report = gendir / "claims_waits.json"
+        source = """fn take() -> i64 { let n, got = qget<i64>(1); n }
+fn relay() -> i64 { take() }
+fn apply<F>() -> i64 { F() }
+fn forward<G>() -> i64 { apply() { G() } }
+fn other() -> i64 { forward() { let n, got = qget<i64>(1); n } }
+fn safe() -> i64 { apply() { 5 } }
+let start = relay();
+fn main() { qput(3); qput(4); print(start, relay(), other(), safe()); }
+"""
+        for level in ("-O0", "-O2"):
+            tc.write_text(probe, source)
+            code, out, err = r.goose("check", level, "--claims-json", probe)
+            tc.write_text(report, out)
+            tc.write_text(probe, source.replace("let n, got = qget<i64>(1); n", "qget<i64>()"))
+            code, out, err = r.goose("check", level, "--claims-json", "--claims-since", report, probe)
+            try:
+                data = json.loads(out)
+                direct = [f["name"] for f in data["functions"] if f["waits"]]
+                via = [f["name"] for f in data["functions"] if f["waitsInCalls"]]
+                good = (code == 0 and direct == ["take", "other"] and via == ["relay", "apply", "forward", "main"]
+                        and data["globals"]["waitsInCalls"] and not data["globals"]["waits"]
+                        and data["totals"]["cannotAbort"] == 7 and "fn take " in err and "fn other " in err
+                        and "may wait without end: relay, apply, forward, main" in err
+                        and "global initializers\n  may wait without end at qget in what it calls" in err)
+            except (ValueError, KeyError):
+                good = False
+            if good:
+                r.ok("claims of untimed qget " + level)
+            else:
+                r.fail("claims of untimed qget " + level, out + err)
+    r.show_task(claims_waits)
     # A shared partition is checked once before the fork or lane loop.
     # The worker uses that check at both calls and still checks each k.
     def chunk_at_checks():
@@ -2982,12 +3373,15 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
         # of those builds caps the versions at its own level (GS_SIMD) and
         # runs that level's lanes whatever the machine has. The build after
         # them is the default one, whose functions choose.
+        #
+        # A loop with a reduction runs in lanes only where they were measured
+        # to pay (Spmd::When), by the compiler and the level: here everywhere.
         def clang_spmd(f, ccx=None):
             ccx = ccx or clang
             who = "msvc" if ccx is not clang else "clang"
             name = f.stem
             src = gendir / f"spmd{who}-{name}.c"
-            code, out, err = r.goose("-O2", "-o", src, f)
+            code, out, err = r.goose("-O2", "-o", src, f, env=dict(os.environ, GOOSE_SPMD_SUMS="1"))
             if code != 0:
                 r.fail(f"spmd-{who} {name}.goose", out + err)
                 return
@@ -3064,7 +3458,7 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
                                      rf"GS_SIMD_TARGET{lv} static \w+ {fn}_simd{lv}\(", ctext, re.M)
                            for lv, bits in ((1, 256), (2, 512)))
             wrong = [fn for lowered, fn in ((1, "orbit_g"), (1, "grid_par_g"), (1, "scaled_g"),
-                                            (1, "halves_g"), (0, r"\w+_par_g\w*"))
+                                            (1, "halves_g"), (1, r"\w+_par_g\w*"), (0, "picked_g"))
                      if not versions(lowered, fn)]
             if not re.search(r"^static void grid_g\(", ctext, re.M) or "grid_g_simd" in ctext:
                 wrong.append("grid_g (one function, no versions)")
@@ -3073,8 +3467,28 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
             else:
                 r.ok(f"simd for versions {name}.goose")
 
+        # Where the lanes run a loop with a reduction (Spmd::When): what the
+        # report says of it and the condition its C is under.
+        def simd_for_reductions():
+            name = "spmd_reduce_where"
+            src = gendir / f"{name}.c"
+            code, out, err = r.goose("-O2", "--simd-report", "-o", src, HERE / "codegen" / f"{name}.goose")
+            if code != 0:
+                r.fail(f"simd for reductions {name}.goose", out + err)
+                return
+            got = [re.sub(r"^.*?:(\d+): simd for: ", r"\1: ", line) for line in (out + err).splitlines()
+                   if ": simd for: " in line and "simd for: lowered" not in line]
+            got += sorted({line.strip() for line in src.read_text(encoding="utf-8").splitlines()
+                           if line.strip().startswith("#if GS_SPMD && GS_VBITS")})
+            want = (HERE / "expected" / f"{name}.report").read_text(encoding="utf-8").splitlines()
+            if got != want:
+                r.fail(f"simd for reductions {name}.goose", "\n".join(got))
+            else:
+                r.ok(f"simd for reductions {name}.goose")
+
         r.show_task(lanes_vocab)
         r.show_task(simd_for_versions)
+        r.show_task(simd_for_reductions)
         if args.profile == "sanitize":
             pass  # The full generated-C suite already ran through Clang.
         elif not clang:
@@ -3114,6 +3528,25 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
             checks.append(("run", code == 0 and out.strip() == "verbs", out + err))
         code, out, err = tc.run_capture([exe, "check", probe])
         checks.append(("check", code == 0 and not out and not err, out + err))
+        # A standard library can store a byte view that escapes into user code.
+        lib = gendir / "view_stdlib"
+        lib.mkdir(exist_ok=True)
+        tc.write_text(lib / "std.goose", """struct View { bytes: const u8[:] }
+var shared = View { "abcdefgh" };
+fn put(x: const i64[:]) { shared.bytes = bytes_of(x); }
+""")
+        use = gendir / "view_user.goose"
+        tc.write_text(use, """import std;
+var b: i64[>..] = [1, 2, 3, 4];
+fn mix(s: const u8[:], o: i64[:]) {
+    par for i in o.len { o[i] = s[o.len - 1 - i]; }
+}
+fn go() { let v = shared; mix(v.bytes, b[..]); }
+fn main() { go(); put(b[..]); go(); print(b); }
+""")
+        code, out, err = tc.run_capture([exe, "check", "--stdlib", lib, use])
+        checks.append(("--stdlib escaping byte view", code == 1 and "s may alias parameter o" in err,
+                       out + err))
         # A mode that stops before C emission has no native build to run.
         for flag in ("--tokens", "--parse", "--dump", "--dump-docs", "--check"):
             code, out, err = tc.run_capture([exe, "build", "--cc", "no-such-compiler", flag, probe])
@@ -3237,6 +3670,16 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
         code, out, err = tc.run_capture([exe, "check", "--no-bce", nobce])
         checks.append(("check --no-bce, a checkfree fn", code == 0 and
                        "checkfree is not verified under --no-bce" in err, out + err))
+        tc.write_text(nobce, "abortfree fn f(x: i64) -> i64 { 2 / x }\nfn main() { print(f(1)); }\n")
+        code, out, err = tc.run_capture([exe, "check", "--no-bce", nobce])
+        checks.append(("check --no-bce, an abortfree fn", code == 0 and
+                       "abortfree is not verified under --no-bce" in err and "may abort" not in err,
+                       out + err))
+        tc.write_text(nobce, "fn main() { abortfree fn f(x: i64) -> r: i64 ensures r > 0 { 2 / x } print(f(1)); }\n")
+        code, out, err = tc.run_capture([exe, "check", "--no-bce", nobce])
+        checks.append(("check --no-bce, nested claims", code == 0 and
+                       "abortfree is not verified under --no-bce" in err and
+                       "ensures is not verified under --no-bce" in err, out + err))
         # --simd-report says of each simd for whether it was lowered to lanes,
         # and names a C function that is called once per lane.
         simdrep = gendir / "verbs_simd_report.goose"
@@ -4018,7 +4461,7 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
             r.show_task(r.known_compile_failure, f, stage, detail)
 
     # Recovery fixtures: several errors each, which the parser and the
-    # checker go on past (docs/design/language_server.md §5 D), reported in
+    # checker go on past (docs/implementation.md §2 and §3.1), reported in
     # the order found, in text and as JSON. Each `// error:` marker is part
     # of the message of the error in its position, and there are no others.
     recovery = sorted((HERE / "errors_tc" / "recovery").glob("*.goose"))

@@ -20,10 +20,11 @@ implemented on the fork branch `feature/wasm`: `goose build --target wasm64`
 with fixed partitions, the growth checks of §2 (`GS_GROWTH_CHECKS`),
 `--target wasm64-web` with a page that runs the program in a browser, and
 threads on both and the gfx package on the web, through WebGPU. The rest is a
-proposal. Spec §10.4 says that platforms
-without address-space reservation fall back to "index-based references +
-bounds-checked growth", and leaves the details open (open issue 15). This
-note works them out. Its cost figures are estimates, not measurements.
+proposal. The spec says that platforms without address-space reservation fall
+back to index-based references and bounds-checked growth
+([§10.4](../goose_spec.md#104-runtime-environment)), and leaves the details
+open (open item 15 of its Appendix B). This note works them out. Its cost
+figures are estimates, not measurements.
 
 ## 1. The problem
 
@@ -56,8 +57,7 @@ The checks go wherever a stack's top moves up:
   length prefix reserved and patched afterwards (`OpenRzDest`,
   `EmitReprefix`, `EmitSlidePrefix`, varint prefixes), frame objects, the
   `_er` twins, the generated walkers;
-* the runtime: a slice pool's freelist, which grows on a stack of its own
-  (`gs_spans_*`), `gs_bld_append` in `goose.h`, and the helpers that write at
+* the runtime: `gs_bld_append` in `goose.h`, and the helpers that write at
   a top with no bound, such as `gs_fmt_i64(top, v)` (up to 20 bytes). Each of
   these needs a reservation first: a worst case for a scalar, a check per
   chunk when rendering a nested value.
@@ -81,7 +81,7 @@ already uses to cap `hardware_threads()`.
   pages back after a peak (there is no `memory.discard`).
 * **Capacity.** The real limit is each stack's size. Programs need few
   regions: `--stacks` reports 5 for `samples/14_bst`, 6 for
-  `12_huffman`, 10 for `18_json` (8 stacks and 2 globals' stacks), and 6
+  `12_huffman`, 11 for `18_json` (9 stacks and 2 globals' stacks), and 10
   for `23_mandelbrot_threads` plus 2 per worker. 4 GB over 10 regions is
   400 MB per stack. Workers multiply the count.
 * **Sizing from a profile.** The high-water mark of each stack index in a
@@ -171,14 +171,17 @@ In order of risk, not size:
    appended after the call returns. Packages then recompile unchanged, with
    `gs_bld_append` gaining its capacity check.
 4. **The way codegen writes memory accesses**, which is mechanical work to
-   change. A rough count is 35 `*(T *)` dereferences, 140 emitted `->`, 26
-   `mem*` calls and 21 `->top`, mostly through `LoadLoc`, `IndexLoc`,
-   `DerefLoc`, `PointeeLv` and `VarLoc`.
+   change. Codegen has on the order of a few hundred places that emit a
+   dereference, a `->`, a `mem*` call or a stack's `top`, mostly through
+   `LoadLoc`, `IndexLoc`, `DerefLoc`, `PointeeLv` and `VarLoc`. The lane
+   lowering of `simd for` (`src/codegen_spmd.h`) writes its loads, stores and
+   gathers itself.
 5. **Unchanged**: the parser, the typechecker, the optimizer, BCE apart from
    view hoisting, and the standard library, which is Goose source the same
-   codegen compiles. The library's only contact with C is its externs: math on
-   scalars, `find_any` and `find_pair` on slices, `os`'s builders, and
-   `json`'s `frexp` with an `i32&`.
+   codegen compiles. The library's only contact with C is its externs, which
+   take scalars and references to them (`math`, the wide arithmetic and
+   `float_text` of `std`), slices (`find_any` and `find_pair`) and
+   builders (`os`).
 
 ## 7. Wasm costs outside the data stacks
 
@@ -189,7 +192,13 @@ In order of risk, not size:
   `STACK_OVERFLOW_CHECK`).
 * **The OS layer** (`runtime_os.h`) maps onto WASI or Emscripten.
 * **Threads** need shared memory, which browsers give only to
-  cross-origin-isolated pages.
+  cross-origin-isolated pages. Without it a `par for` can run its chunks in
+  order on the calling thread, as it does under TinyCC.
+* **Lanes.** `simd for` compiles to clang's vector extensions
+  ([implementation §6.16](../implementation.md#616-par-for-and-simd-for)),
+  which clang also has for wasm's 128-bit SIMD. Versions picked at run time
+  do not apply: a module that uses an instruction the engine lacks does not
+  load.
 
 ## Recommendation
 

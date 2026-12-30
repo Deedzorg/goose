@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
+typedef struct gs_stack {
     uint8_t *top;
     uint8_t *lim;   /* Where its growth stops (the runtime's gs_stack). */
 } gs_stack;
