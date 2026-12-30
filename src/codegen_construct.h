@@ -322,7 +322,7 @@ inline bool CodeGen::HasSelfRelRef(TypeExpr *t) {
 // checker allows nothing else (TypeCheck::AllowNamedResult), and a copy
 // would keep offsets measured from the local.
 // Leaves the linear values the C lvalue lv of type t holds empty
-// (docs/design/ownership.md): a null reference, an empty slice, each of them
+// (§5.5): a null reference, an empty slice, each of them
 // all zero bits, as their default is (EmitDefaultInto).
 inline void CodeGen::EmitLinearEmpty(const string &lv, TypeExpr *t) {
     if (t->lq) {
@@ -1293,8 +1293,10 @@ inline void CodeGen::GenArrayLit(ArrayLit *al, const string &stk, const string &
         auto cv = GenX(al->capexpr);
         auto t = T();
         L("int64_t ", t, " = ", cv, ";");
-        L("if (", t, " < 0 || ", t, " > (int64_t)UINT32_MAX) "
-          "gs_abort(GS_E_CAPRANGE, ", LocArgs(al->line, AB_CAPACITY), ");");
+        auto lit = Is<IntLit>(al->capexpr);
+        if (!lit || lit->val < 0 || lit->val > UINT32_MAX)
+            L("if (", t, " < 0 || ", t, " > (int64_t)UINT32_MAX) "
+              "gs_abort(GS_E_CAPRANGE, ", LocArgs(al->line, AB_CAPACITY), ");");
         L("*(gs_u32 *)", Top(stk), " = (uint32_t)", t, ";");
         L("*(gs_u32 *)(", Top(stk), " + 4) = 0;");
         Bump(stk, cat("8 + ", t, " * ", FixedSize(elem)));

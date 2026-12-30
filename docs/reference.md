@@ -73,8 +73,8 @@ without a line feed after it is an error.
 **Identifiers** are `[A-Za-z_][A-Za-z0-9_]*`. The keywords are listed in
 [Appendix A](#appendix-a-keywords-and-operators). A few words are keywords
 only in one position and names everywhere else: `from` after a `return`
-value, `upto` after an unsigned type in a type, `requires` after a
-function's results, `inline` and `checkfree` before `fn`, `deprecated` before the other function qualifiers, `fields`,
+value, `upto` after an unsigned type in a type, `requires` and `ensures`
+after a function's results, `inline`, `checkfree` and `abortfree` before `fn`, `deprecated` before the other function qualifiers, `fields`,
 `variants` and `types` in a `const for` header, `has_default`, `same` and
 `holds_linear` in a `const if` or `const assert` condition, and `assert` after
 `const`. `in` is a keyword throughout.
@@ -214,8 +214,27 @@ fn main() {
 
 Every local must be initialized before it is read, on every path. Fixed
 arrays must be fully initialized; the fill literal `[v; n]` makes this easy
-for a large array. An inner scope may redeclare a name, which shadows the
-outer one. Spec §4.4.
+for a large array. A `var` array of plain numbers may also be filled element
+by element, at constant indices or in a `for` over a constant range. It counts
+as assigned once every element is written, and until then only the elements
+written on every path may be read:
+
+```goose
+fn powers() -> i64[8] {
+    var p: i64[8];
+    p[0] = 1;
+    for i in 1..8 { p[i] = p[i - 1] * 2; }
+    return p;
+}
+
+fn main() { print(powers()); }
+```
+
+```
+[1, 2, 4, 8, 16, 32, 64, 128]
+```
+
+An inner scope may redeclare a name, which shadows the outer one. Spec §4.4.
 
 ### Globals
 
@@ -2482,7 +2501,7 @@ struct bundling an `items` array and its reuse metadata in one declaration.
 Owners must be local or global variables; functions take them by reference.
 
 **`reusable` and `reusable[]` are deprecated.** The builtins remain available
-for existing code and the [remaining migration gaps](design/root_structs.md#separate-follow-up-reusable-pools-in-the-stdlib).
+for existing code and the [remaining migration gaps](design/root_structs.md#what-still-keeps-reusable-in-the-language).
 Their removal is a later step.
 
 Import `slot_pool` to use these operations:
@@ -2579,9 +2598,8 @@ subranges, empty slices, high-water storage and relocation.
 A slot or a run that is taken and never given back is a leak, and one given
 back twice is handed out twice, to two users of the same storage. Declaring
 the handle `linear` makes giving it back exactly once a rule the checker
-follows. This is the linear form of
-[design/ownership.md](design/ownership.md), implemented to gain experience
-with it: the rules here may still change.
+follows. The feature is experimental: the rules here may still change, and
+[design/ownership.md](design/ownership.md) has what may be added.
 
 `linear` is a type qualifier, written before the type: `linear Conn&`,
 `linear Conn?`, `linear u8[:]`, `linear Window` for a struct, `linear u64`
@@ -2908,7 +2926,18 @@ fn main() {
 21 1 2
 ```
 
-Spec §3.11, `docs/design/index_types.md`.
+**An index or a relative reference.** Both `u32 in nodes` and
+`Node&<u32 in nodes>` ([section 11](#11-relative-references)) are checked
+once, when they are stored, and followed without a check. Use a relative
+reference for a link that is only ever followed: a list, a tree, a map slot
+that points at a node. It works for elements of variable size, which cannot be
+indexed, and for a field inside an element. Use an index where the number
+itself is useful: to reach several parallel arrays, to compute a neighbour or a
+range, to compare or sort, to load with `from_bytes`, or to leave the process,
+as a mesh's index buffer goes to a GPU. A `u16` index reaches 65,535 elements
+of any size, and a `u16` link 64 KB of the pool.
+
+Spec §3.11.
 
 ### `checkfree fn`
 
@@ -2949,7 +2978,9 @@ Inside a `checkfree` function, the compiler must prove at least these
 checks unnecessary:
 
 * a constant index into a fixed array;
-* an index of `a`'s index type into `a`;
+* an index of `a`'s index type into `a`, also through a reference parameter
+  that is that global at every call
+  ([below](#a-library-whose-ids-need-no-checks));
 * an index of `a`'s index type into `b`, where `b.len >= a.len` was
   asserted and neither array has changed since;
 * a `for` index into the array whose length is its count;
@@ -2961,7 +2992,67 @@ calls ([below](#requires)). The error reports which check remained and why.
 `checkfree` goes after
 `export` and before `inline`, `simd`, `recursive` or `fn`, and a nested
 function inherits it. Spec §7.14. `goose check --claims` lists the functions
-that could be declared so as they stand.
+that could be declared so as they stand, and `--claims-since` compares with an
+earlier report: it lists the checks an edit left unproven.
+
+### `abortfree fn`
+
+`abortfree` asks for more: that nothing which runs inside the function can
+abort at all. Besides the bounds checks, it refuses a division whose divisor
+may be 0, a `push` that may not fit a limited array, a `pop` that may find the
+array empty, an `assert` that may fail and an `abort` that may be reached, in
+the function and in all it calls:
+
+```goose
+struct Recent { times: i64[..4] }
+
+abortfree fn note(r: Recent&, at: i64) {
+    if r.times.len < 4 { r.times.push(at); }        // full: dropped
+}
+
+abortfree fn mean_gap(r: const Recent&) -> i64 {
+    let n = r.times.len;
+    if n < 2 { return 0; }                          // so there is a last, and n - 1 > 0
+    (r.times[n - 1] - r.times[0]) / (n - 1)
+}
+
+fn main() {
+    var r = Recent { times: [] };
+    for t in [3, 8, 15, 21, 40] { note(r, t); }
+    print(mean_gap(r));
+}
+```
+
+```
+6
+```
+
+Without its condition, the `push` is an error that says what is missing:
+
+```goose
+abortfree fn note(times: i64[..4]&, at: i64) {
+    times.push(at)          // error: nothing shows times.len + 1 <= 4
+}
+
+fn main() {
+    var times: i64[..4] = [];
+    for t in hardware_threads() { note(times, t); }
+}
+```
+
+Such a function states what it needs in a condition, or in a `requires`
+clause, which is for its callers to meet ([below](#requires)). An `assert`
+does not help, since it can fail itself. The condition has to compare
+variables and lengths: read a field or an element into a `let`, test that, and
+divide by it. Some operations have a check that
+nothing removes, so they are errors in any `abortfree` code: `resume`, storing
+a relative reference narrower than 64 bits, and the operations of a slice
+pool. A `qget` without a time is one too, since it may wait forever.
+
+What stays possible is a call of `exit`, and running out of stack or memory:
+growing a `[>..]` array and printing are therefore fine. `goose check
+--claims` lists the functions that could be declared so. `abortfree` includes
+`checkfree`, stands where it does, and is not written beside it. Spec §7.19.
 
 ### `requires`
 
@@ -3010,7 +3101,8 @@ fn main() {
 }
 ```
 
-A call that can only fail is a compile error in any function:
+A call that can only fail is a compile error in any function, as
+[every check that can only fail](#checks-that-can-only-fail) is:
 
 ```goose
 fn at(xs: i64[:], i: i64) -> i64 requires i >= 0 && i < xs.len { xs[i] }
@@ -3039,12 +3131,108 @@ More complex arithmetic can leave a check even when the arguments are
 unchanged. For example, a function requiring `n % 2 == 0` can pass `n` to
 another with the same clause. The compiler can bound each remainder but
 may fail to show that the two evaluations agree. The second call then
-keeps a run-time check, or gives an error in `checkfree` code.
+keeps a run-time check, or gives an error in `checkfree` and `abortfree`
+code.
 
 An `extern fn` and a `coro fn` take no clause. `main`, an `export fn`, a
 thread's entry point and a `format` overload check theirs on every call
 that comes from outside the program's own calls. Spec §7.17.
 `goose check --claims` lists the calls that leave a clause open.
+
+### `ensures`
+
+A function can also say what is so whenever it returns. Its results get names
+for that, as its parameters have:
+
+```goose
+fn largest(xs: i64[:]) -> at: i64
+    requires xs.len > 0
+    ensures 0 <= at && at < xs.len
+{
+    var best = 0;
+    for x, i in xs { if x > xs[best] { best = i; } }
+    best
+}
+
+fn fill(out: i64[>..]&, n: i64) requires n >= 0 ensures out.len == n {
+    out.clear();
+    for i in n { out.push(i * 7 % 5); }
+}
+
+fn main() {
+    var xs: i64[>..] = [];
+    fill(xs, 9);
+    print(xs[largest(xs)], " ", xs[8]);     // no check on either
+}
+```
+
+```
+4 1
+```
+
+The compiler proves the clause at every return, so it costs nothing when the
+program runs. Callers can rely on it wherever they are: in a recursive cycle,
+where the call is not inlined, and when the body changes to another that keeps
+the promise. Where it cannot be proven the function does not compile:
+
+```goose
+fn half(n: i64) -> r: i64 ensures r >= 0 { n / 2 }    // error: `r >= 0` is not proven at this return
+fn main() { print(half(6)); }
+```
+
+Then either the clause promises too much, the function has to ask for more
+(`requires n >= 0`), or the reason is one the compiler does not find. For the
+last, state it with an `assert` before the return, which is checked as any
+other is. For what a function leaves in an array, that is the end of the body:
+
+```goose
+let W = 32;
+let H = 8;
+
+fn generate(img: u8[>..]&) ensures img.len == W * H {
+    img.clear();
+    for y in H { for x in W { img.push((x ^ y) as u8); } }
+    assert(img.len == W * H);       // the two loops together push W * H
+}
+
+fn main() {
+    var img: u8[>..] = [];
+    generate(img);
+    print(img[W * H - 1]);          // no check
+}
+```
+
+```
+24
+```
+
+The compiler uses the function's `requires` clause and what the functions
+it calls promise. It can also infer results of simple integer helpers
+such as `min` and `max`. Conditions are written as those of `requires`
+are, over the results too: an integer by its name, an array or slice by its
+`.len`. Lengths of arrays passed by reference are those at the return.
+Leave out what a caller could not tell from its own variables: a `var`
+parameter and the fields of a struct passed by value or returned are errors
+in a clause.
+
+What it proves best are ranges and lengths:
+
+* a position a search found, or -1 (`-1 <= at && at < xs.len`), also of a
+  binary search;
+* a counter or an array that a `for` loop grows by one element at most each
+  time round (`n <= xs.len`, `out.len <= xs.len`), and by exactly one
+  (`out.len == xs.len`);
+* a value kept in range by `min`, `max`, `clamp`, `%` or its type;
+* the index of an element just pushed (`at == xs.len - 1`).
+
+It does not find a sum over nested loops, as above, or of two lengths, and says
+nothing about elements. A pair such as `found` and `at` cannot be tied
+together, for want of `||`: let the search return -1 or `xs.len` for "none"
+and test that.
+
+Many of the standard library's functions say so in their signatures
+([stdlib.md](stdlib.md)): `position`, `lower_bound`, `rand_int`, `trim` and
+`split` among them. An `extern fn` and a `coro fn` take no clause. Spec §7.18.
 
 ### A context whose ids need no checks
 
@@ -3086,7 +3274,9 @@ fn main() {
 7
 ```
 
-The functions share one `ctx`. Passing a `TokenId` where a `NodeId` is
+The functions share one `ctx`. One that takes it as a parameter,
+`c: Context&`, needs no check in `c.nodes` for an id of `ctx.nodes` either, as
+long as every call of it passes `ctx`. Passing a `TokenId` where a `NodeId` is
 expected is a compile error. An id can still index a different array as a
 plain integer, with the usual bounds check. Here the checks are where ids
 are made. In a program that hands its context around, `goose check --claims`
@@ -3140,6 +3330,70 @@ Read a link into a local before testing it, as `total` does: what a test
 says is remembered of a local, and not of a field. An index that adds the
 element it names, as in `ctx.nodes[add_node(…)]`, aborts, because the length
 is read before the index is worked out; give the new id a name first.
+
+### A library whose ids need no checks
+
+A library cannot name the global that a program keeps its data in. Make it
+generic over the type of its ids, and let the program fill that in with an
+index type of its own global:
+
+```goose
+// The library: I is the id of a node.
+struct Edge<I> { to: I, cost: i64 }
+root struct Graph<I> { names: i64[>..] = [], edges: Edge<I>[>..] = [] }
+
+fn add<I>(g: Graph<I>&, name: i64) -> I {
+    g.names.push(name);
+    return (g.names.len - 1) as I;
+}
+
+fn connect<I>(g: Graph<I>&, to: I, cost: i64) {
+    g.edges.push(Edge<I> { to, cost });
+}
+
+checkfree fn dearest<I>(g: Graph<I>&) -> i64 {
+    var cost = 0;
+    var name = -1;
+    for e in g.edges {
+        if e.cost > cost { cost = e.cost; name = g.names[e.to]; }
+    }
+    return name;
+}
+
+// A program with two of them. Each has ids of its own type.
+var roads = Graph<u32 in roads.names> { .. };
+var rails = Graph<u32 in rails.names> { .. };
+
+fn main() {
+    let a = roads.add(100);
+    let b = roads.add(200);
+    roads.connect(a, 5);
+    roads.connect(b, 9);
+    rails.connect(rails.add(300), 1);
+    print(roads.dearest(), " ", rails.dearest());
+}
+```
+
+```
+200 300
+```
+
+`roads` and `rails` are of different types, so `rails.connect(a, 1)`, with an
+id of `roads`, is a compile error, and `dearest` is compiled once for each. In
+each, `g` is the same global at every call, which the compiler finds from the
+calls: `g.names` is then the array that the ids index, and `checkfree` holds.
+Two globals of *one* type, `Graph<u32 in roads.names>`, would be passed to one
+`dearest`, and its check would stay.
+
+This holds for a `let` that names the reference or a field of it, and for a
+parameter that takes the array, `names: i64[>..]&`. It does not for a `var`
+parameter, which can be rebound, for a slice, which has the length it was made
+with, or for an `export fn`, which C code may call.
+
+An id that may be absent is a type parameter of its own, `<I, O>` with
+`Graph<u32 in g.nodes, u32 in? g.nodes>`, since `I?` in the library is an
+optional *reference* to an `I`. With plain integers for the ids, the graph
+can be a local, and the checks stay.
 
 ---
 
@@ -3456,7 +3710,7 @@ Rect
 Dot
 ```
 
-Spec §6.5, `docs/design/const_for.md`.
+Spec §6.5.
 
 ### `const if`: selection at specialization time
 
@@ -3560,7 +3814,7 @@ fn main() {
 [7, 7, 7]
 ```
 
-Spec §6.5, `docs/design/const_for.md` section 11.
+Spec §6.5.
 
 ### Functions that never return
 
@@ -3820,16 +4074,19 @@ Spec §7.5.
 | `thread_fn` | a worker's entry point | [22](#22-threads) |
 | `coro fn` | a coroutine, whose name is also the type of its frame | [below](#coroutines) |
 | `checkfree fn` | no bounds check may remain in it | [15](#checkfree-fn) |
+| `abortfree fn` | nothing in it may abort | [15](#abortfree-fn) |
 | `inline fn` | inlined at every call, whatever its size | below |
 | `simd fn` | built once per instruction-set level | below |
 | `deprecated fn` | a call or a use as a value warns | below |
 
 After the results, `requires` states what every call must meet
-([section 15](#requires)).
+([section 15](#requires)), and `ensures` what is so when it returns
+([section 15](#ensures)). A result can have a name for that, `-> at: i64`,
+which only the clause uses.
 
 The qualifiers come in a fixed order: `deprecated` and its optional
-message first, then `export` or `extern`, then `checkfree`, `simd`,
-`inline`, `recursive`, and `fn` or `thread_fn`; `coro` comes directly
+message first, then `export` or `extern`, then `checkfree` or `abortfree`,
+`simd`, `inline`, `recursive`, and `fn` or `thread_fn`; `coro` comes directly
 before `fn`.
 
 `deprecated "use copy_from" fn copy_into(...)` keeps the old function and
@@ -3877,9 +4134,9 @@ fn main() { print(checksum("goose"), " ", clamp01(1.5)); }
 
 ### Coroutines
 
-*Experimental. This follows [design/coroutines.md](design/coroutines.md),
-which has the reasons, the rules in full and what the first version leaves
-out (its section 10).*
+*Experimental: the rules may still change. They are in full in
+[spec §7.16](goose_spec.md#716-coro-fn-coroutines-experimental), and
+[design/coroutines.md](design/coroutines.md) has what may be added.*
 
 A `coro fn` is a function that can stop at a `yield` and be continued from
 there later. It declares both the function and the type of its **frame** under
@@ -4397,7 +4654,8 @@ error: line 1: bad age
 * **It is checked statically.** Every call of a function containing
   `return … from load` must lie within a call of `load`, which the
   whole-program compiler verifies in call-graph order, so no such return
-  goes uncaught at run time.
+  goes uncaught at run time. A worker is not within the calls around its
+  `thread_spawn`.
 * **Each frame checks a hidden discriminant** instead of unwinding the stack.
   After a call, each frame on the path checks a flag and returns immediately
   when propagating; normal epilogues run, so every data stack restores itself.
@@ -4429,6 +4687,73 @@ exit code. The last two never return, which the checker uses
 ([section 16](#functions-that-never-return)). None of them is catchable.
 An `assert` on a function's arguments is better a `requires` clause
 ([section 15](#requires)), which is judged at each call.
+Spec §9.3.
+
+### Checks that can only fail
+
+A check that fails every time it runs is a mistake, and the compiler reports
+it where it can see it:
+
+```goose
+fn last(xs: i64[:]) -> i64 { xs[xs.len] }       // error: never `xs.len < xs.len`
+fn main() { let xs = [1, 2, 3]; print(last(xs[..])); }
+```
+
+```goose
+fn average(xs: i64[:]) -> i64 {
+    var total = 0;
+    for x in xs { total += x; }
+    if xs.len == 0 { return total / xs.len; }   // error: `xs.len` is always 0 here
+    total / xs.len
+}
+fn main() { let xs = [1, 2, 3]; print(average(xs[..])); }
+```
+
+This covers indexing, slicing, conversion to an index type, division and `%`,
+growing a limited array past its capacity, popping or resizing below empty,
+`assert`, and calls that break a `requires` clause. The error says what is
+never so and, where constants decide it, their values:
+
+```
+this index can only fail: `i + 1 < xs.len` is never so at this point (i + 1 is 4, xs.len is 3)
+```
+
+The compiler checks each specialization with its own constants. At a call
+it can use an [`ensures`](#ensures) clause and sometimes work out what a
+simple integer helper returns even without one. When checking the body
+of `share` below, it knows that `none()` returns zero. It assumes no
+particular value for the ordinary parameter `n`, even though the only call
+passes zero.
+
+```goose
+fn none() -> i64 { 0 }
+fn share(n: i64) -> i64 {
+    if n > 0 { return n / none(); }     // error: the divisor is zero
+    0
+}
+fn main() { print(share(0)); }
+```
+
+Guard the value at the point of use. For example, if an empty group means
+each share is zero, check the group size before dividing.
+
+```goose
+fn none() -> i64 { 0 }
+fn share(n: i64) -> i64 {
+    let size = none();
+    if size == 0 { return 0; }
+    n / size
+}
+fn main() { print(share(12)); }
+```
+
+```
+0
+```
+
+The compiler skips branches it can rule out. A generic's instance for a
+length of 0 or 1 can also keep a run-time check in code it may never reach.
+To end a program on purpose, write `abort(msg)` or `assert(false)`.
 Spec §9.3.
 
 ---
@@ -4520,10 +4845,11 @@ declares. Errors and `--dump` name the target: `goose_gfx2d::Sprite`.
 Globals are initialized before `main`, in declaration order within a
 file, with imported files first. So an initializer may use a global from a
 module the file imports, and may call functions. It is an error to name a
-global before its initializer has run, whether in an earlier initializer
-or in a function that such an initializer calls. Converting into an index
-type of a global array, or a `from_bytes` verifying one, reads that
-array's length, so it counts as naming the array. The whole program runs
+global before its initializer has run, whether in an earlier initializer,
+in a function that such an initializer calls, or in a worker it spawns.
+Converting into an index type of a global array, or a `from_bytes`
+verifying one, reads that array's length, so it counts as naming the
+array. The whole program runs
 inside an implicit outermost scope that owns the globals: they are the
 outermost roots for the lifetime rules. A global growable array owns the
 bottom of a data stack for the program's life, which makes it a natural
@@ -4923,7 +5249,7 @@ relative references: a shrink of the result would free what its own links
 still name. It checks an array of index types against its array. Links into a *field* of an element, and `in pool` links, are
 not serializable. A `bytes_of` view is never writable, since bytes written
 through it would be links the checker never proved. The byte contract is in
-`docs/design/serialization.md`. Spec §3.9, §9.4, §12.
+[implementation §6.9](implementation.md#69-generated-walkers). Spec §3.9, §9.4, §12.
 
 ---
 
@@ -5076,10 +5402,11 @@ runs under the in-process backend with no C toolchain installed. Spec
 C wrapper under the function's name, or the string given. The function
 must be top-level and non-generic, with explicit parameter types and at
 most one typed result. Defaults, `return … from`, pool parameters and
-builders are not supported at the boundary. Scalars and flat fixed-size
-values are returned by value, and a `const u8[:]` result comes back as a
-pointer plus an extra `int64_t *` length parameter (the bytes are not
-NUL-terminated).
+builders are not supported at the boundary, and neither is calling a
+function whose `return … from` would leave the export. Scalars and flat
+fixed-size values are returned by value, and a `const u8[:]` result comes
+back as a pointer plus an extra `int64_t *` length parameter (the bytes are
+not NUL-terminated).
 
 ```goose
 export fn hello_world() -> const u8[:] { return "Hello, world!" }
@@ -5154,14 +5481,14 @@ varint i8 i16 i32 i64 u8 u16 u32 u64 f32 f64`.
 
 **Contextual keywords**, which are regular identifiers everywhere else: `from`
 (after a `return` value), `upto` (after an unsigned type in a type),
-`inline`, `checkfree` and `trusted` (before `fn`, `recursive`, `simd` or
+`inline`, `checkfree`, `abortfree` and `trusted` (before `fn`, `recursive`, `simd` or
 `thread_fn`), `deprecated` (before the other function qualifiers, optionally
 followed by a string), `linear` (before a type), `distinct` (before a
 parameter's type), `reduce` (before `var`), `fields`, `variants` and
 `types` (in a `const for` header),
 `has_default`, `same` and `holds_linear` (in a `const if` or `const assert`
-condition), `assert` (after `const`), `requires` (after a function's
-results), `coro` (before `fn`), and in a
+condition), `assert` (after `const`), `requires` and `ensures` (after a
+function's results), `coro` (before `fn`), and in a
 `coro fn`: `yield` and `resume` (after the header's results), and `yield`
 (in the body).
 
