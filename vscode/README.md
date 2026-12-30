@@ -35,6 +35,7 @@ has the configuration for Neovim, Helix and Emacs.
 - Syntax highlighting for `.goose` files, including nested block comments,
   escaped strings and characters, raw `"""` strings across lines, decimal/hex
   floats, namespaces and builtins.
+- GLSL highlighting inside raw `"""` strings that look like shader source.
 - Highlighting for `goose` fenced code blocks in Markdown (``` or `~~~`), in the
   editor and in the Markdown preview.
 - Bracket matching, auto-closing, indentation, comment toggling, folding and
@@ -76,7 +77,7 @@ The language server also completes names in scope and members after a `.`,
 finds references and calls, renames, shows inlay hints, folds, and formats:
 **Format Document** (Shift+Alt+F) lays the file out as `goose format` does,
 and `"editor.formatOnSave": true` does it on every save. It does not provide
-debugging (`docs/design/language_server.md` has the plan). A function body
+debugging, which [debugger.md](../docs/debugger.md) covers. A function body
 that no instantiation reaches has no inferred types; hover indicates this, and
 member completion falls back to listing all fields and functions.
 

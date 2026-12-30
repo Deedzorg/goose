@@ -115,7 +115,7 @@ inline Val Ident::Check(TypeCheck &tc, TypeExpr *) {
             v.unsizedparam = vd->unsizedorigin ? vd->unsizedorigin : vd;
         } else {
             v.Set(vd, true);
-            v.byteview = vd->contentbyteview;
+            v.byteview = tc.HoldsByteView(vd, v.type);
             v.writable = !vd->copybind && !vd->parindex && !(vd->type && vd->type->cq);
             v.reusable = vd->reusable;
             v.nonneg = vd->nonneg;
@@ -285,7 +285,7 @@ inline Val ArrayLit::Check(TypeCheck &tc, TypeExpr *expected) {
     }
     if (elems.empty() && !fillval && expected && expected->kind == TY_SLICE && expected->lq) {
         // [] at a linear slice is the empty run, which holds nothing and
-        // views nothing (docs/design/ownership.md 4.6): what a take()
+        // views nothing (§5.5): what a take()
         // leaves behind. It points nowhere, so a variable it initializes
         // takes its first binding from the run it is given later, at
         // whatever depth that one's pool is.
@@ -525,6 +525,8 @@ inline Val Dot::Check(TypeCheck &tc, TypeExpr *) {
             if (auto en = tc.ast.LookupEnum(id->name, id->ns))
                 return tc.CheckVariantConst(this, en);
     }
+    auto start = tc.FilledRoot(this);
+    TypeCheck::Saved<Ident *> filled(tc.cur.filledroot, start ? start : tc.cur.filledroot);
     auto ov = tc.CheckV(obj, nullptr);
     if (tc.IsUntypedEmptyArray(ov.type)) tc.NoUntypedEmptyArray(ov, obj, cat(".", name));
     obj->exprtype = ov.type;

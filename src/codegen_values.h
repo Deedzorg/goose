@@ -551,7 +551,7 @@ inline string CodeGen::GenPure(Node *n) {
 // not already a C name or a number is read into a temp first; a signed `%`
 // also gets the temp it keeps the remainder in.
 inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const string &r,
-                            Line line) {
+                            Line line, bool safediv) {
     auto pure = [&](const string &x) {
         auto core = x;
         while (core.size() > 2 && core.front() == '(' && core.back() == ')' &&
@@ -573,7 +573,7 @@ inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const strin
     // A literal divisor other than zero fails no check.
     auto literal = !b.empty() && b.find_first_not_of("0123456789uUlL") == string::npos &&
                    b.find_first_of("123456789") != string::npos;
-    auto loc = literal ? DebugLocArgs(line) : LocArgs(line, AB_DIVISION);
+    auto loc = literal || safediv ? DebugLocArgs(line) : LocArgs(line, AB_DIVISION);
     if (div) return DivQ(ct, cat("gs_div_", IntSfx(s), "(", a, ", ", b, ", ", loc, ")"), r);
     if (IsUnsigned(s))
         return DivQ(ct, cat("gs_mod_", IntSfx(s), "(", a, ", ", b, ", ", loc, ")"), r);
@@ -582,21 +582,37 @@ inline string CodeGen::DivX(bool div, IntStorage s, const string &l, const strin
     return DivQ(ct, cat("gs_mod_", IntSfx(s), "(", t, ", ", a, ", ", b, ", ", loc, ")"), r);
 }
 
+// Whether a C expression is an integer literal, parenthesized or not.
+inline bool CodeGen::IntLiteralX(const string &x) {
+    auto core = x;
+    while (core.size() > 2 && core.front() == '(' && core.back() == ')' &&
+           core.find_first_of("()", 1) == core.size() - 1)
+        core = core.substr(1, core.size() - 2);
+    size_t i = !core.empty() && core[0] == '-' ? 1 : 0;
+    if (i >= core.size() || !isdigit((uint8_t)core[i])) return false;
+    for (; i < core.size(); i++)
+        if (!isdigit((uint8_t)core[i]) && !strchr("uUlL", core[i])) return false;
+    return true;
+}
+
 // C compiler bug workaround [clang-uniform-division] (test/cc_bugs/README.md).
 // The result q, of C type ct, of a division by the C expression `divisor`:
 // through runtime.h's GS_DIVQ, which keeps clang's loop vectorizer away from
 // a loop that divides inside, unless the divisor is an integer literal. Every
 // division and remainder the C has by anything else goes through here.
 inline string CodeGen::DivQ(const string &ct, const string &q, const string &divisor) {
-    auto core = divisor;
-    while (core.size() > 2 && core.front() == '(' && core.back() == ')' &&
-           core.find_first_of("()", 1) == core.size() - 1)
-        core = core.substr(1, core.size() - 2);
-    size_t i = !core.empty() && core[0] == '-' ? 1 : 0;
-    bool literal = i < core.size() && isdigit((uint8_t)core[i]);
-    for (; i < core.size(); i++)
-        if (!isdigit((uint8_t)core[i]) && !strchr("uUlL", core[i])) literal = false;
-    return literal ? q : cat("GS_DIVQ(", ct, ", ", q, ")");
+    return IntLiteralX(divisor) ? q : cat("GS_DIVQ(", ct, ", ", q, ")");
+}
+
+// C compiler bug workaround [msvc-shifted-one-guard] (test/cc_bugs/README.md).
+// The left shift of the C expression l, of C type ct, by the C expression n.
+// DO NOT write a shift by anything but a literal as a plain gs_shl_* or `<<`:
+// cl 19.51 then silently gives wrong results for loops on `1 << i`. Every left
+// shift the C has goes through here, whatever its left operand is, since cl
+// can find that to be 1 after inlining.
+inline string CodeGen::ShlX(const string &ct, IntStorage s, const string &l, const string &n) {
+    if (IntLiteralX(n)) return cat("gs_shl_", IntSfx(s), "(", l, ", (int64_t)(", n, "))");
+    return cat("GS_MSVC_BUG_SHL(", ct, ", ", IntSfx(s), ", ", l, ", (int64_t)(", n, "))");
 }
 
 // Scalar `l op r` at type t, an integer or a float type: the one table of
@@ -607,8 +623,9 @@ inline string CodeGen::DivQ(const string &ct, const string &q, const string &div
 // default l and r cast to t, which realizes the implicit widening of
 // operands the typechecker unified without converting them. `nonneg`: a
 // `/`, `%` or `>>` computed unsigned and unchecked (Binary::nonneg).
+// `safediv`: a `/` or `%` whose check cannot fail (Binary::safediv).
 inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const string &r, Line line,
-                              bool nonneg, string lx, string rx) {
+                              bool nonneg, bool safediv, string lx, string rx) {
     assert(t->kind == TY_FLT || (t->kind == TY_INT && t->intstorage != IS_VARINT));
     switch (op) {
         case T_PLUSEQ:  op = T_PLUS;   break;
@@ -644,7 +661,7 @@ inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const stri
         case T_MINUS: return cat("gs_sub_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_MUL:   return cat("gs_mul_", sfx, "(", l, ", ", r, OvfLocArgs(s, line), ")");
         case T_DIV: case T_MOD:
-            if (!nonneg) return DivX(op == T_DIV, s, l, r, line);
+            if (!nonneg) return DivX(op == T_DIV, s, l, r, line, safediv);
             if (IsUnsigned(s))
                 return DivQ(ct, cat("(", ct, ")(", lx, op == T_DIV ? " / " : " % ", rx, ")"), r);
             return DivQ(ct, cat("(", ct, ")((uint64_t)(", lx, op == T_DIV ? ") / " : ") % ",
@@ -652,7 +669,7 @@ inline string CodeGen::ArithX(TType op, TypeExpr *t, const string &l, const stri
         case T_BITAND: return cat("(", ct, ")(", lx, " & ", rx, ")");
         case T_BITOR:  return cat("(", ct, ")(", lx, " | ", rx, ")");
         case T_XOR:    return cat("(", ct, ")(", lx, " ^ ", rx, ")");
-        case T_SHL:    return cat("gs_shl_", sfx, "(", l, ", (int64_t)(", r, "))");
+        case T_SHL:    return ShlX(ct, s, l, r);
         case T_SHR:
             if (!nonneg) return cat("gs_shr_", sfx, "(", l, ", (int64_t)(", r, "))");
             return cat("(", ct, ")((uint64_t)(", lx, ") >> ((int64_t)(", r, ") & ", IntBits(s) - 1,
@@ -1180,7 +1197,7 @@ inline string CodeGen::AdaptToFixed(Loc lv, TypeExpr *et, Line ln) {
 
 // The elements of the array or slice at `lv` copied into the
 // static-capacity limited array (type `et`) at the C lvalue `dst`, under
-// its capacity check (§4.2). The count and the elements are read before
+// its capacity check (§4.2) unless the source's type fits. The count and the elements are read before
 // anything is written, and with `overlap` they move as memmove moves them,
 // so the source may lie in `dst`'s own slots.
 inline void CodeGen::CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const string &dst,
@@ -1188,8 +1205,12 @@ inline void CodeGen::CopyIntoLimited(Loc lv, TypeExpr *et, Line ln, const string
     auto v = ArrayView(lv);
     auto nn = T();
     L("int64_t ", nn, " = ", v.len, ";");
-    L("if (", nn, " > ", ArrSize(et->arr),
-      ") gs_abort(GS_E_CAPACITY, ", LocArgs(ln, AB_CAPACITY), ");");
+    auto from = lv.t->kind == TY_ARRAY ? lv.t->arr : nullptr;
+    auto fits = from && (from->akind == A_FIXED || (from->akind == A_LIMITED && lv.val)) &&
+                ArrSize(from) <= ArrSize(et->arr);
+    if (!fits)
+        L("if (", nn, " > ", ArrSize(et->arr),
+          ") gs_abort(GS_E_CAPACITY, ", LocArgs(ln, AB_CAPACITY), ");");
     L(overlap ? "gs_memmove" : CopyFn(), "(", dst, ".e, ", v.elems, ", (size_t)(", nn, " * ",
       FixedSize(et->arr->sub), "));");
     L(dst, ".len = (", IntCT(LenStore(et->arr)), ")", nn, ";");
@@ -1968,7 +1989,7 @@ inline void CodeGen::GenElemwiseInto(TypeExpr *t, TType op, Line line, const str
     GenElemwiseLeaves(t, dst, [&](TypeExpr *tt, const string &path) {
         auto a = cat("(", l, ")", lscalar ? string() : path);
         auto c = cat("(", r, ")", rscalar ? string() : path);
-        return ArithX(op, tt, a, c, line, false, a, c);
+        return ArithX(op, tt, a, c, line, false, false, a, c);
     });
     if (vec) L("#endif");
 }

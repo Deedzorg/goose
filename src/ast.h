@@ -255,7 +255,7 @@ struct TypeName : TypeDetail {       // TY_UNRESOLVED and TY_GENERIC
                                      // alias makes differ from `name`; empty if not known.
     string_view ns;                  // Where an unqualified name resolves first: the
                                      // namespace of the declaration it was written in
-                                     // (docs/design/namespaces.md).
+                                     // (spec §11.1).
     vector<TypeExpr *> args;         // Args on a TY_GENERIC are an error (typecheck).
     bool varmode = false;            // T.. as written; resolution moves it to TypeEnum.
     bool integerparam = false;       // This lexical generic names a value, not a type.
@@ -300,7 +300,7 @@ struct TypeVariant : TypeDetail {    // TY_VARIANT
     SVariant *variant = nullptr;     // Resolved declaration; null until its ADT is known.
 };
 
-// `u32 in a` / `u32 upto a` on a TY_INT (docs/design/index_types.md): a
+// `u32 in a` / `u32 upto a` on a TY_INT (spec §3.11): a
 // value below a.len (at most a.len for `upto`) wherever it can be named. As
 // for a pool, the name is what the parser saw and typecheck resolves it
 // once; the array is part of the type's identity from then on. Copies of a
@@ -324,7 +324,7 @@ struct TypeExpr {
     // reference or slice, one whose pointee or elements are. Part of the
     // type's identity (TypeEq); a C type does not carry it.
     bool cq = false;
-    // `linear T` (docs/design/ownership.md): a value carrying an obligation,
+    // `linear T` (§5.5): a value carrying an obligation,
     // which is not copied and is consumed exactly once. On a reference or
     // slice the obligation is a claim on what it points at, on any other
     // value on the value itself. Part of the type's identity (TypeEq); a C
@@ -700,7 +700,7 @@ struct Roots {
 // holds (VarDef::ref) all carry one.
 struct Prov : Roots {
     bool writable = false;       // Writable provenance (§9.5).
-    // A `bytes_of` view (docs/design/serialization.md): a u8 slice over the
+    // A `bytes_of` view (spec §12): a u8 slice over the
     // element region of an array of some other type. The shrink scans of §5.1
     // and §5.2 otherwise dismiss a slice whose pointee the root's elements
     // cannot contain -- true of every other slice, and exactly wrong here.
@@ -1154,9 +1154,8 @@ NODE(Binary)
     // provably nonnegative and a divisor provably positive, so codegen
     // computes it unsigned, with no zero or overflow check to make.
     bool nonneg = false;
-    // Filled by BCE for a `/` or `%`: the divisor is provably positive, so
-    // the operation cannot abort.
-    bool posdiv = false;
+    // Filled by BCE for a `/` or `%`: the operation cannot abort.
+    bool safediv = false;
     Binary(Line l, TType _op, Node *_l, Node *_r) : Node(l, NKind), op(_op), left(_l), right(_r) {}
 NODE_END
 
@@ -1188,8 +1187,9 @@ NODE(Dot)
     bool IsField() const { return !variantconst && member < 0; }
 NODE_END
 
-// One conjunct of a function's `requires` clause (§7.17), which the parser
-// makes an assert of ahead of the body's first statement (Call::req). A copy
+// One conjunct of a function's `requires` or `ensures` clause (§7.17, §7.18).
+// Of a `requires` clause's, the parser makes an assert ahead of the body's
+// first statement (Call::req). A copy
 // of that assert made for one call of the function, in a body inlined at the
 // call or beside a call the optimizer restated, has a Requirement of its own,
 // naming the call.
@@ -1199,6 +1199,16 @@ struct Requirement {
     Line call;                  // Line 0 at the head of sf's own body.
     string here;                // cond with that call's arguments for sf's parameters.
 };
+
+// The conditions a clause joins with &&, in order.
+template<typename F> void EachConjunct(Node *cond, const F &f) {
+    if (auto b = Is<Binary>(cond); b && b->op == T_ANDAND) {
+        EachConjunct(b->left, f);
+        EachConjunct(b->right, f);
+    } else {
+        f(cond);
+    }
+}
 
 NODE(Call)
     BCE_WALK
@@ -1244,13 +1254,20 @@ NODE(Call)
     // An operation that may abort, where BCE proved that it does not: pop and
     // pop_n of no more than the array holds, resize to a length it can take,
     // push and append within a limited array's capacity, an assert that
-    // holds. Codegen omits the check.
+    // holds, a move between slices of one length, a pool's free of a slot it
+    // has. Codegen omits the check, but for a chunk's and a queue limit's.
+    // Of an `abort`, that no run gets to it.
     bool nobc = false;
     // An assert that is a conjunct of a `requires` clause, which one.
     Requirement *req = nullptr;
+    // Which conjuncts of the callee's `requires` clause the arguments were
+    // proven to meet in the code as written (BCE::RefuteAll), by bit: what
+    // stands for this call after inlining does not check them.
+    uint32_t reqsmet = 0;
+    bool MetRequirement(size_t k) const { return k < 32 && (reqsmet >> k & 1); }
     TypeExpr *qtype = nullptr;  // qlimit<T>: T, which names the queue (§11.2).
     const string *shaderblob = nullptr;  // embed_shader's compiled blob or embed_file's bytes, in Ast::shaders.
-    // A call of a coroutine from a coroutine's body (coroutines.md 4.4), as
+    // A call of a coroutine from a coroutine's body (§7.16), as
     // the checker restates it (TypeCheck::CheckCoroCall): a block that
     // starts the callee's frame from the arguments, resumes it until it
     // finishes, yielding what it yields, and gives its result. Every pass
@@ -1555,7 +1572,7 @@ NODE(ConstFor)
 NODE_END
 
 // A compile-time query, valid in the condition of a `const if` or a
-// `const assert` only (const_for.md §11.3): `has_default<A>` of a fields<T>
+// `const assert` only (spec §6.5): `has_default<A>` of a fields<T>
 // accessor binding, `same<T1, T2>` of two types, or `holds_linear<T>` of one.
 enum QueryKind { Q_HAS_DEFAULT, Q_SAME, Q_HOLDS_LINEAR };
 
@@ -1586,7 +1603,7 @@ NODE(ConstIf)
     ConstIf(Line l) : Node(l, NKind) {}
 NODE_END
 
-// `const assert c, "message";` (const_for.md §11.7): a statement whose
+// `const assert c, "message";` (spec §6.5): a statement whose
 // condition, of the kind a `const if` takes, holds in every specialization of
 // the function it is written in; where it does not, the compile fails there
 // with the message.
@@ -1641,7 +1658,7 @@ NODE(Defer)
 NODE_END
 
 // `yield e`, `yield e as V` or `yield e as (V1, V2)` in the body of a
-// `coro fn` (docs/design/coroutines.md 4.3): the body is suspended here, its
+// `coro fn` (§7.16): the body is suspended here, its
 // resumer is handed e, and the next resume continues after it. Its value is
 // what that resume passes, where the coroutine declares `resume X`; with an
 // `as` list, the resume aborts where it passes a variant the list lacks, and
@@ -1700,7 +1717,7 @@ NODE(VarDecl)
     bool isglobal = false;
     bool byref = false;         // `x .= e`: bound by reference, no decay (§3.8).
     bool inline_arg = false;    // Synthesized call argument: caller-scope storage.
-    string_view ns;             // A global's namespace ("" = global; docs/design/namespaces.md).
+    string_view ns;             // A global's namespace ("" = global; spec §11.1).
     string_view doc;            // The comment lines above it (Lexer::doc).
     vector<string_view> names;  // let a, b = f();
     // The results of `a, b = f();`, which the assignments after it in its
@@ -1723,6 +1740,7 @@ NODE(Assign)
     Node *lval, *rhs;
     bool pointee = false;       // Typecheck: lval is a reference and this writes its pointee.
     VarDef *coroold = nullptr;  // The old value a compound assignment keeps across a yield.
+    bool safediv = false;       // As Binary::safediv, for a `/=` or `%=`.
     Assign(Line l, TType _op, Node *_lval, Node *_rhs) : Node(l, NKind), op(_op), lval(_lval), rhs(_rhs) {}
 NODE_END
 
@@ -1772,15 +1790,28 @@ constexpr const char *AB_RELATIVE = "relative reference";
 constexpr const char *AB_CHUNK = "chunk_at";
 constexpr const char *AB_POOL = "pool";
 constexpr const char *AB_RESUME = "coroutine resume";
+constexpr const char *AB_RESULT = "coroutine result";
 constexpr const char *AB_THREAD = "thread";
 constexpr const char *AB_OTHER = "other";
+// No abort: a `qget`, which waits for as long as nothing is put. The claim
+// that a function cannot abort refuses it too (§7.19).
+constexpr const char *AB_WAIT = "wait";
+
+// Where the C of a release build may abort, and which kind of check does it.
+struct AbortSite {
+    Line line;
+    const char *kind;
+    // The body the C is in, null for a global initializer's, then those
+    // inlined into it around the check, outermost first.
+    vector<FnSpec *> in;
+};
 
 // Symbols (top-level declarations). Wrapped in decl nodes so a module's
 // top-level items keep source order for dumping.
 
 struct SFunction {
     string_view name;           // The leaf name, as lexical lookups and diagnostics use it.
-    string_view ns;             // Its namespace, "" for the global one (docs/design/namespaces.md).
+    string_view ns;             // Its namespace, "" for the global one (spec §11.1).
     string_view qname;          // `ns::name`, or just name in the global namespace; interned in Ast.
     Line line;
     Line end;                   // One past the declaration's last byte (its `}` or `;`).
@@ -1801,17 +1832,38 @@ struct SFunction {
     // Declared with `checkfree`, or nested in such a function: a bounds
     // check left in any copy of the body is an error (bce.h).
     bool checkfree = false;
+    // Declared with `abortfree`, or nested in such a function: so is any
+    // other check that can end the program, and an `abort`. Sets `checkfree`.
+    bool abortfree = false;
+    // A nested function inherits its enclosing function's claim.
+    string_view WrittenClaim() const {
+        auto around = isnested ? outer : nullptr;
+        if (abortfree && !(around && around->abortfree)) return "abortfree";
+        if (checkfree && !(around && around->checkfree)) return "checkfree";
+        return {};
+    }
     // Its `requires` clause (§7.17), as written; null for none. What checks it
     // is in the body: one assert per conjunct, ahead of the first statement
     // (Requirement).
     Node *clause = nullptr;
+    // The names its results are declared with (§7.3), aligned with rets, and
+    // empty where one has none.
+    struct ResultName { string_view name; Line line; };
+    vector<ResultName> retnames;
+    string_view ResultNameOf(size_t i) const {
+        return i < retnames.size() ? retnames[i].name : string_view {};
+    }
+    // Its `ensures` clause (§7.18), as written; null for none. No code comes
+    // of it: every return is proven to establish it (BCE::RefuteAll), and
+    // every call gives it to the caller.
+    Node *promise = nullptr;
     // Declared with `trusted`: where an obligation begins or ends without a
-    // check (docs/design/ownership.md). Its `linear` parameters need no
+    // check (§5.5). Its `linear` parameters need no
     // consumer, a plain value meets a `linear` destination in it, and it may
     // write over storage holding `linear` values.
     bool trusted = false;
     bool isthread = false;
-    // Declared `coro fn` (docs/design/coroutines.md): its body may `yield`,
+    // Declared `coro fn` (§7.16): its body may `yield`,
     // and its name is also a struct type, its frame, which a literal starts
     // and `resume` runs. `yieldtype` and `resumetype` are its `yield Y` and
     // `resume X` clauses, null for none; `frame` the frame's declaration,
@@ -1828,6 +1880,7 @@ struct SFunction {
     // it takes the frame by reference too, and returns the results a
     // finished one holds.
     SFunction *resultfn = nullptr;
+    bool iscororesult = false;  // The generated helper that reads a finished frame's results.
     // The resume function of a coroutine (resumefn above): the coroutine.
     // Declared by the parser beside it, in no namespace, with the parameters
     // `frame#` and, where the coroutine has a resume type, `resumed#`.
@@ -1864,6 +1917,11 @@ struct SFunction {
     // against (TypeCheck::ResolveCall).
     bool brokensig = false;
     vector<FnSpec *> specs;     // Specializations (typecheck), owned by Ast.
+    // What its own text does and calls in any of them, the blocks written in
+    // it included, whichever function runs those: for reports (ClaimsSince).
+    // A coroutine's are under its declaration, not its resume function.
+    int texteffects = 0;
+    set<FnSpec *> textcalls;
 
     // Checked once per distinct argument types (§7.7): a function with type
     // parameters or an untyped parameter.
@@ -1881,7 +1939,7 @@ struct SStruct {
     Line line;
     Line end;                   // As SFunction::end.
     string_view doc;            // As SFunction::doc.
-    bool isroot = false;       // Explicit owning layout (docs/design/root_structs.md).
+    bool isroot = false;       // Explicit owning layout (spec §3.4).
     // The frame of a `coro fn` (SFunction::frame): the coroutine. Its last
     // field, `coro#`, holds the coroutine's own state, of a type each
     // instance of the frame has for itself (CoroInst::state).
@@ -2011,7 +2069,7 @@ NODE_END
 enum SizeClass { SC_FIXED, SC_VARIABLE, SC_RESIZABLE, SC_ROOT };
 
 // What the checker knows of a variable carrying an obligation
-// (docs/design/ownership.md): flow state, saved and joined with definite
+// (§5.5): flow state, saved and joined with definite
 // assignment (TypeCheck::FlowState). It holds its value, a `defer` written
 // before here releases it at the exits of the scope `claim` (a
 // Scope::serial), it was consumed, or the paths here disagree; or it is an
@@ -2052,6 +2110,7 @@ struct VarDef {
     // A global's position in ast.globals' definitions (TypeCheck::NoteNarrowed).
     int globalindex = 0;
     bool isparam = false;
+    bool isresult = false;     // Stands for a named result in an `ensures` clause (§7.18).
     // Independently owned fields of a root declaration. These synthetic
     // variables have the owner's scope and stable identities across loop
     // checking passes, but are not source-level bindings.
@@ -2147,6 +2206,8 @@ struct VarDef {
     // slice slots. Stores through any possibly aliased class join this
     // holder, so reads retain only roots known at entry or stored since.
     VarDef *heldholder = nullptr;
+    // One of those two only: the class root it is a view of.
+    VarDef *viewof = nullptr;
     // For variables of reference/slice type: where the value they hold
     // points, fixed at first binding (see typecheck.h header note). A
     // null-initialized optional has no commitment yet (refrootknown false),
@@ -2160,7 +2221,9 @@ struct VarDef {
     // One at a parameter's class is marked where every store of it put views
     // that class's storage holds (RootAlt::classread).
     Roots contents;
-    bool contentbyteview = false; // A stored reference may view raw typed storage.
+    // A stored reference may view raw typed storage: one in it, or for a root
+    // struct in any of its fields (TypeCheck::NoteByteViewIn, ByteViewIn).
+    bool contentbyteview = false;
     // A store other than a parameter's binding has been made into it, in
     // any round of a cycle's check (TypeCheck::HeldParam).
     bool storedinto = false;
@@ -2192,7 +2255,7 @@ struct VarDef {
     int coroparam = -1;
     // A `let` bound to a yield with a list of answers (`yield w as (A, B)`):
     // the variants it holds one of, which a match over it need not go
-    // beyond (coroutines.md 4.3); empty for any other variable.
+    // beyond (§7.16); empty for any other variable.
     vector<SVariant *> oneof;
     // The first comparison relying on the variable being non-negative
     // (§6.1), and the first writable reference bound to it (§4.4), whichever
@@ -2293,7 +2356,7 @@ struct StructInst {
 // keep the numbering of yields in frame images stable.
 enum { CORO_TAG_NEW = 0, CORO_TAG_DONE = 1, CORO_TAG_YIELD = 3 };
 
-// One instance of a coroutine's frame type (docs/design/coroutines.md 4.11).
+// One instance of a coroutine's frame type (§7.16).
 // What a frame holds beside its parameters follows from the body, so it is
 // known once the body has been checked with this instance's types: the
 // *layout check*, a standalone check of the resume function the first time
@@ -2317,7 +2380,7 @@ struct CoroInst {
     enum { PENDING, SETTLING, SETTLED, FAILED } layout = PENDING;
     // The variants some yield's `as` list names, by index in the resume
     // type, where every yield has a list: a resume passing a literal of
-    // another variant is an error where it is written (4.3).
+    // another variant is an error where it is written (§7.16).
     vector<bool> accepted;
     bool acceptsall = false;
     int yields = 0;                     // Suspension points the layout check met.
@@ -2365,7 +2428,7 @@ template<typename F> void EachFieldOf(span<const FieldRun> runs, F f) {
         for (auto ft : *run.ftypes) if (ft) f(ft);
 }
 
-// Whether a value of type t carries an obligation (docs/design/ownership.md):
+// Whether a value of type t carries an obligation (§5.5):
 // it is `linear` itself, or holds a `linear` value by value at any depth,
 // which a plain reference or slice to one does not. `runs` is the pass's
 // FieldRuns, as for AnyFieldOf.
@@ -2464,7 +2527,12 @@ struct RootArg {
     // The argument is a bytes_of view (Prov::byteview). Part of the key for
     // the same reason growshrink is: the shrink scans dismiss a slice whose
     // pointee the root cannot hold, and this is the one that survives that.
+    // So is storage holding one, or leading to one (TypeCheck::LeadsToByteView).
     bool byteview = false;
+    // Which fields of the root struct a reference argument points at hold a
+    // byte view or lead to one, each field being a storage of its own
+    // (TypeCheck::RootComponent): the others are no byte view in the body.
+    vector<int> bytefields;
     // Roots::Exact() of the roots the argument's class stands for (where it
     // may point, or a holder's contents may), ANDed over every call site that
     // reaches the specialization. Deliberately not part of the key: within
@@ -2518,7 +2586,8 @@ struct RootArg {
         return cls == o.cls && ownerparam == o.ownerparam && ownerfield == o.ownerfield &&
                writable == o.writable && reusable == o.reusable &&
                growshrink == o.growshrink && gsvia == o.gsvia && slotread == o.slotread &&
-               byteview == o.byteview && pool == o.pool && heldexact == o.heldexact &&
+               byteview == o.byteview && bytefields == o.bytefields && pool == o.pool &&
+               heldexact == o.heldexact &&
                unknown == o.unknown;
     }
 };
@@ -2667,6 +2736,17 @@ struct EnvRead {
     Roots contents;
     bool contentbyteview = false;
     bool slotref = false;
+};
+
+// Where an argument points and what it holds, which is what a call maps the
+// stores of its callee's body by (FnSpec::openargs).
+struct OpenArg {
+    Roots roots, contents, held;
+    VarDef *holderfrom = nullptr;
+    bool byteview = false;
+    bool heldbyteview = false;
+    bool heldfreshview = false;
+    bool operator==(const OpenArg &) const = default;
 };
 
 // An exit of a body outside a specialization's activation that its check
@@ -2822,6 +2902,12 @@ struct FnSpec {
     vector<VarDef *> params;
     vector<TypeExpr *> rets;       // TY_VOID-free: empty = no return values.
     bool retsknown = false;
+    // The conjuncts of the `ensures` clause (§7.18), checked for this
+    // specialization, and what stands for its results in them, aligned with
+    // rets: null for one without a name.
+    struct Promise { Requirement *req; Node *cond; };
+    vector<Promise> promises;
+    vector<VarDef *> results;
     bool inprogress = false;
     // Its check was in progress when the root being checked ended on an
     // error (TypeCheck::CheckRoot): checked no further, never reused, and a
@@ -2861,7 +2947,8 @@ struct FnSpec {
     // The needs as call paths are judged by them (TypeCheck::NeedOnPath):
     // `target` is the innermost call of any function in `named`, which holds
     // the overloads a `from` names, or the target's function alone for a plain
-    // return in a function value (§7.6, §7.9).
+    // return in a function value (§7.6, §7.9). Null where a function nothing
+    // calls was checked with no such call around it (TypeCheck::uncalled).
     struct Need {
         FnSpec *target;
         const vector<SFunction *> *named;   // One of TypeCheck::fnsets.
@@ -2925,6 +3012,15 @@ struct FnSpec {
     // it, mapped the same way (TypeCheck::ReturnThroughCalls): no other call
     // reuses the check.
     bool storesout = false;
+    // While the body ran, code that names variables outside it -- its own
+    // where it is nested, a function value's -- read one its stores may go
+    // into (TypeCheck::JoinOpenStores): a store it makes after that reaches
+    // the read on the next iteration of a loop of its own (TypeCheck::
+    // AddStoreEvent). Where a store it had made by then may have, as the
+    // call's arguments say, `openargs` holds those: the check stands for a
+    // call passing the same.
+    bool openreads = false;
+    vector<OpenArg> openargs;
     // A value with self-relative references is returned as the body's named
     // result, which is right only where it is built at the destination
     // (TypeCheck::CheckNamedResultUses): the body is never inlined, where a
@@ -2960,7 +3056,7 @@ inline bool Call::NeverReturns() const {
 }
 
 // ---------------------------------------------------------------------------
-// Namespaces (docs/design/namespaces.md): one symbol-table scope each, the
+// Namespaces (spec §11.1): one symbol-table scope each, the
 // global one named "". Within one, types (structs/enums/aliases) share a
 // namespace, functions overload, and globals have their own.
 
@@ -3000,7 +3096,7 @@ inline string_view GlobalLeaf(string_view name) {
 // ---------------------------------------------------------------------------
 // Ast: owner of everything produced by parsing.
 
-// A package (docs/design/packages.md §4.1): a directory of modules, under
+// A package (docs/packages.md): a directory of modules, under
 // which a file's `import a.b;` resolves `a/b.goose`. Package 0 is the
 // program, rooted at its root file's directory; a standard library
 // directory is one too, once a module in it is reached.
@@ -3025,9 +3121,9 @@ struct Package {
     bool stdlib = false;
     string cachekey;      // A git source's place under GOOSE_HOME/pkg; "" for a path.
     int builtin = -1;     // Its index in builtin_packages when compiled into the compiler.
-    // The sidecar beside its entry, `<name>.build` (docs/design/packages.md
-    // §4.7), read when the package is loaded: the C it compiles, which makes
-    // its native part (§5), and the rest of its settings.
+    // The sidecar beside its entry, `<name>.build` (docs/packages.md §4),
+    // read when the package is loaded: the C it compiles, which makes its
+    // native part (native.h), and the rest of its settings.
     string sidecar;
     bool hassidecar = false;
     vector<string> csources, cincludes, cheaders;     // Absolute.
@@ -3084,7 +3180,7 @@ struct Ast {
     // Every namespace alias, `namespace name = target;`, with the file that
     // declares it and where its target is written: the parser rewrites
     // `name::x` to `target::x` in that file alone, and the driver checks the
-    // targets once every file is parsed (docs/design/namespaces.md).
+    // targets once every file is parsed (spec §11.1).
     struct NsAlias { int fileidx; string_view name, target; Line targetline; };
     vector<NsAlias> nsaliases;
     // The namespace `name` stands for in a file: an alias's target, else
