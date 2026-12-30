@@ -331,6 +331,33 @@ struct Optimizer {
         return found;
     }
 
+    // The same for an abortfree function, where codegen follows the enclosing
+    // InlineBlocks (CodeGen::Bodies) for all it writes that can abort. Only a
+    // number, reference or slice worked out by what has no check at all does
+    // without the block.
+    static bool NeedsAbortfreeScope(Node *v, TypeExpr *as) {
+        auto plain = [](TypeExpr *t) {
+            return t && (ScalarType(t) || t->kind == TY_REF || t->kind == TY_SLICE);
+        };
+        return !plain(v->exprtype) || !plain(as) || !NeverAborts(v);
+    }
+    static bool NeverAborts(Node *n) {
+        if (!n || Is<Ident>(n) || Is<IntLit>(n) || Is<FltLit>(n) || Is<BoolLit>(n)) return true;
+        if (auto d = Is<Dot>(n)) return NeverAborts(d->obj);
+        if (auto u = Is<Unary>(n)) return NeverAborts(u->child);
+        if (auto ac = Is<AsCast>(n))
+            return ScalarType(ac->totype) && !ac->totype->ix && NeverAborts(ac->child);
+        if (auto b = Is<Binary>(n)) {
+            auto t = b->left->exprtype;
+            auto divides = (b->op == T_DIV || b->op == T_MOD) && !(t && t->kind == TY_FLT);
+            return !divides && NeverAborts(b->left) && NeverAborts(b->right);
+        }
+        if (auto fi = Is<IfExpr>(n))
+            return NeverAborts(fi->cond) && NeverAborts(fi->thenb) && NeverAborts(fi->elseb);
+        if (auto bl = Is<Block>(n)) return bl->stmts.empty() && NeverAborts(bl->tail);
+        return false;
+    }
+
     // C nesting. Codegen opens a C block for every Block -- a function or
     // inlined body, an arm, a loop body -- but the then-block of a flat if
     // (IfExpr::flat), whose contents go in the block the if is in, which
@@ -617,13 +644,15 @@ struct Optimizer {
     }
 
     // The checks among stmts that stand at the head of a function's body
-    // become those of one call of it, at `call`, passing args.
-    void RequireAt(span<Node *const> stmts, Line call, const vector<Node *> &args) {
+    // become those of one call of it, passing args.
+    void RequireAt(span<Node *const> stmts, const Call *call, const vector<Node *> &args) {
+        size_t k = 0;
         for (auto st : stmts) {
             auto c = Is<Call>(st);
             if (!c || !c->req || c->req->call.line) continue;
             auto &r = *c->req;
-            c->req = ast.NewRequirement({ r.sf, r.cond, call, RequirementText(r, &args) });
+            c->req = ast.NewRequirement({ r.sf, r.cond, call->line, RequirementText(r, &args) });
+            c->nobc = call->MetRequirement(k++);
         }
     }
 
@@ -969,7 +998,7 @@ inline Node *Optimizer::TryInline(Call *c) {
         }
     }
     auto body = inl.CpBlock(K->body);
-    RequireAt(body->stmts, c->line, argnodes);
+    RequireAt(body->stmts, c, argnodes);
     body->stmts.insert(body->stmts.begin(), decls.begin(), decls.end());
     auto ib = ast.New<InlineBlock>(c->line, K->sf, K, body);
     ib->exprtype = c->exprtype;
@@ -1045,7 +1074,8 @@ inline Node *Optimizer::TryInline(Call *c) {
     // lose it: codegen takes an operator's type from the operand's exprtype,
     // so `narrow_u8() + wide` would compute at u8 after inlining.
     auto unwrap = [&](Node *v) -> Node * {
-        if (K->sf->checkfree && NeedsCheckfreeScope(v)) return ib;
+        if (K->sf->abortfree ? NeedsAbortfreeScope(v, c->exprtype)
+                             : K->sf->checkfree && NeedsCheckfreeScope(v)) return ib;
         return RestoreType(v, c->exprtype);
     };
     if (body->stmts.empty() && body->tail && !ReturnsTo(body->tail, K->sf))
@@ -1170,8 +1200,9 @@ inline Node *Call::Cp1(Inliner &inl) const {
     c->builtin = builtin;
     c->poolcheck = poolcheck;
     c->ownedchunk = ownedchunk;
-    c->nobc = nobc;   // Of a clause's check a loop's head restates (TailRecursion).
+    c->nobc = nobc;
     c->req = req;
+    c->reqsmet = reqsmet;
     c->qtype = qtype;
     c->shaderblob = shaderblob;
     c->rettypes = rettypes;
@@ -1190,7 +1221,9 @@ inline Node *Call::Cp1(Inliner &inl) const {
 }
 
 inline Node *Index::Cp1(Inliner &inl) const {
-    return inl.ast.New<Index>(line, inl.Cp(obj), inl.Cp(idx));
+    auto c = inl.ast.New<Index>(line, inl.Cp(obj), inl.Cp(idx));
+    c->nobc = nobc;
+    return c;
 }
 
 inline Node *SliceExpr::Cp1(Inliner &inl) const {
@@ -1200,6 +1233,7 @@ inline Node *SliceExpr::Cp1(Inliner &inl) const {
     c->lo_from_end = lo_from_end;
     c->hi_from_end = hi_from_end;
     c->cmpview = cmpview;
+    c->nobc = nobc;
     return c;
 }
 
@@ -1207,6 +1241,7 @@ inline Node *AsCast::Cp1(Inliner &inl) const {
     auto c = inl.ast.New<AsCast>(line, inl.Cp(child), type, unchecked);
     c->implicit = implicit;
     c->totype = totype;
+    c->nobc = nobc;
     return c;
 }
 

@@ -321,11 +321,11 @@ inline bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeExpr *
     auto slotof = [&](VarDef *r) -> VarDef * {
         if (slice) return nullptr;
         if (r && !r->type && sub->kind == TY_SLICE) return r->heldslice;
-        return r && r->type && IsRefOrSlice(r->type) ? r : nullptr;
+        return IsBoundVar(r) ? r : nullptr;
     };
     auto byteview = p.byteview || p.Any([&](const RootAlt &a) {
         auto slot = slotof(a.root);
-        return (a.root && a.root->contentbyteview) || (slot && slot->ref.byteview);
+        return ByteViewIn(a.root) || (slot && slot->ref.byteview);
     });
     // A grow-only array's views may be stored anywhere, so they may lie as
     // many references further on as the pointee's type leads.
@@ -460,7 +460,7 @@ inline Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
         // A root struct's field has a variable of its own (RootComponent),
         // which is never bound: what was stored in the field says where its
         // slice points, as it does for any other field.
-        if (r->type && IsRefOrSlice(r->type) && !r->componentowner) {
+        if (IsBoundVar(r)) {
             NoteEnvRead(r);
             auto v = RefProvOf(r);
             out.Add(v);
@@ -471,8 +471,8 @@ inline Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
         }
         if (!r->type) {
             out.Add({ r, false, r, false });
-            out.byteview = out.byteview || r->contentbyteview;
-            out.freshview = out.freshview || r->contentbyteview;
+            out.byteview = out.byteview || ByteViewIn(r);
+            out.freshview = out.freshview || ByteViewIn(r);
             continue;
         }
         LVal lv;
@@ -538,6 +538,7 @@ inline bool TypeCheck::BoundAnywhere(VarDef *vd) {
 inline Prov TypeCheck::GlobalVarRead(VarDef *vd) {
     auto t = vd->type;
     Prov p = vd->ref;
+    p.byteview = p.byteview || ByteViewIn(vd);
     Roots self;
     self.Set(vd, true);
     auto slotread = SlotReadable(t);
@@ -718,6 +719,19 @@ inline Roots TypeCheck::ProjectRoots(const Roots &parents, TypeExpr *t, int fiel
     return out;
 }
 
+// The step of a path from a root struct of type t, where p points, into its
+// field. What p says of the struct's storage holds of any of its fields
+// (NoteByteViewIn): whether this one holds a byte view is on its own record.
+inline void TypeCheck::StepIntoField(Prov &p, TypeExpr *t, int field) {
+    p.TakeAlts(ProjectRoots(p, t, field));
+    p.byteview = p.Any([&](const RootAlt &a) {
+        if (!a.root) return p.byteview && !a.exact;
+        if (!a.root->componentowner) return p.byteview;
+        if (OuterLocal(a.root)) NoteEnvRead(a.root);
+        return ByteViewIn(a.root);
+    });
+}
+
 // Find the argument naming a class or an ancestor of a projected class.
 inline int TypeCheck::ClassParam(FnSpec *spec, VarDef *root, bool &view) {
     for (auto r = root; r; r = r->componentowner)
@@ -760,8 +774,8 @@ inline VarDef *TypeCheck::NewVar(string_view name, TypeExpr *type, Line l, bool 
 
 // Name lookup: current frame's scopes innermost-out, then what the body sees
 // outside them (free variables of nested fns / function values, §7.5), then
-// globals, in the namespace order of docs/design/namespaces.md, unless a type
-// parameter or nested function of the name hides them (§11.1). What a body
+// globals, in the namespace order of spec §11.1, unless a type parameter or
+// nested function of the name hides them. What a body
 // finds outside its own scopes, at `use`, is part of its key (NoteEnvRead).
 inline VarDef *TypeCheck::LookupVar(string_view name, string_view ns, Node *use) {
     auto top = (int)frames.size() - 1;
@@ -984,6 +998,7 @@ inline TypeCheck::FlowState TypeCheck::SaveFlow() {
         if (v->narrowed) f.globals.push_back({ v, v->narrowed });
     f.reachable = reachable;
     f.kills = cur.kills;
+    f.fills = cur.fills;
     return f;
 }
 
@@ -1000,6 +1015,7 @@ inline void TypeCheck::RestoreFlow(const FlowState &f) {
     for (auto [v, narrowed] : f.globals) v->narrowed = narrowed;
     reachable = f.reachable;
     cur.kills = f.kills;
+    cur.fills = f.fills;
 }
 
 inline TypeCheck::FlowMark TypeCheck::MarkFlow() {
@@ -1063,6 +1079,7 @@ inline TypeCheck::FlowState TypeCheck::JoinFlow(const FlowState &a, const FlowSt
                 if (k.container == l.container && k.base == l.base && k.path == l.path)
                     joined.kills.push_back({ k.container, k.base, k.path, std::min(k.at, l.at) });
     }
+    joined.fills = JoinFills(a, b);
     joined.reachable = a.reachable || b.reachable;
     return joined;
 }
@@ -1602,7 +1619,7 @@ inline Val TypeCheck::CheckBlockVal(Block *b, TypeExpr *expected, bool wantvalue
 
 inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalue) {
     // Arms a `const for` generates join the list first, so that every check
-    // below is the one a written match gets (const_for.md §5).
+    // below is the one a written match gets (spec §6.5).
     ExpandArms(m->arms);
     if (m->arms.empty()) Error(m, "match has no arms: its const for generated none");
     auto onpath = argpath == m;
@@ -1703,7 +1720,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
             if (!arm.pat.binder.empty()) {
                 // An arm a const for generated binds a payload-less variant
                 // too, to an empty value of its variant type: generic code
-                // writes one arm for every variant (const_for.md §10).
+                // writes one arm for every variant (spec §6.5).
                 if (!found->has_payload && !arm.generated)
                     Error(arm.body, cat("variant ", found->name, " has no payload to bind"));
                 auto vt = ast.VariantTypeOf(enumtype, found, m->line);
@@ -1764,7 +1781,7 @@ inline Val TypeCheck::CheckMatch(MatchExpr *m, TypeExpr *expected, bool wantvalu
                         if (!intemp)
                             for (auto &a : held.alts) a.slotread = true;
                         Saved<Node *> fit(fitnode, m);
-                        RecordStore(binder, held, sv.byteview, nullptr,
+                        RecordStore(binder, held, LoadsByteView(sv, vt), nullptr,
                                     intemp ? contents.from : HolderSource(sv));
                     }
                 }
@@ -1991,6 +2008,8 @@ inline TypeCheck::Scope TypeCheck::CheckLoopPasses(Node *x, FlowState &head,
         auto lp = cur.looppasses.back();
         cur.looppasses.pop_back();
         auto next = sc.backedges ? JoinFlow(entry, sc.backedge) : entry;
+        // What is written stays written, so the back edges have it all.
+        next.fills = entry.fills;
         // A linear variable held on entry that an iteration consumed: the
         // next pass meets it at the consume, which says so (UseLinear).
         if (linearused) {
@@ -2208,7 +2227,7 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
                 bindtype = LoadType(elem);
             }
             // An element holding a linear value is not copied out of the array
-            // (docs/design/ownership.md 4.2): a struct of them binds by
+            // (§5.5): a struct of them binds by
             // reference, and a handle as the borrow of it, its plain type.
             if (HoldsLinear(elem)) {
                 if (!elem->lq) {
@@ -2282,6 +2301,7 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
             pathopt = id->vdef;
     }
     auto head = SaveFlow();
+    BeginFillLoop(x);
     auto sc = CheckLoopPasses(x, head, [&] {
         if (pathopt && !pathopt->narrowed)
             Error(x->iter, cat("optional value must be narrowed (if/guard/assert) before use: "
@@ -2290,7 +2310,8 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
         ParScope ps(*this, x);
         if (readback) {
             auto slotread = SlotReadable(elemtype);
-            auto rb = ReadBackRoot(elemtype, seqprov, seqprov.byteview,
+            iterprov.byteview = LoadsByteView(seqprov, elemtype);
+            auto rb = ReadBackRoot(elemtype, seqprov, iterprov.byteview,
                                    intemp ? &contents : nullptr, slotread, true);
             iterprov.TakeAlts(rb);
             for (auto &a : iterprov.alts) a.slotread = slotread;
@@ -2311,7 +2332,7 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
             if (!intemp)
                 for (auto &a : held.alts) a.slotread = true;
             Saved<Node *> fit(fitnode, x);
-            RecordStore(vd, held, iterprov.byteview, nullptr,
+            RecordStore(vd, held, LoadsByteView(iterprov, bindtype), nullptr,
                         intemp ? contents.from : HolderSource(iterprov));
         }
         if (IsRefOrSlice(bindtype)) BindProv(vd, iterprov);
@@ -2323,6 +2344,9 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
             idx->parindex = x->par != 0;
             x->idxdef = idx;
         }
+        auto &fl = cur.fillloops.back();
+        fl.binder = fl.lo == fl.hi ? nullptr : elemtype ? x->idxdef : vd;
+        fl.needs.clear();
         // In a coroutine's body, what the loop counts with is variables of
         // its own, which a yield in the body keeps with the binders.
         if (x->iterkind == IK_RANGE) CoroForVars(x, x->iter->exprtype, x->iter->exprtype);
@@ -2362,6 +2386,7 @@ inline void TypeCheck::CheckFor(ForLoop *x) {
         CheckLoopBody(x->body);
         if (ps.pb) CheckParBody(x, *ps.pb);
     });
+    EndFillLoop(sc);
     JoinBreakFlow(sc, true);
     LinearAgree(x, "loop");
 }
@@ -2576,7 +2601,7 @@ inline void TypeCheck::CheckDefer(Defer *d) {
     if (deferunnarrows) deferunnarrows->insert(unnarrows.begin(), unnarrows.end());
     if (deferlinear) deferlinear->insert(linearops.begin(), linearops.end());
     // A linear variable the body consumes, takes or replaces it claims
-    // (docs/design/ownership.md 4.3), whether it holds a value here or is
+    // (§5.5), whether it holds a value here or is
     // empty: every exit of the block the defer is written in then releases
     // it, and until one does the code after the defer may borrow it but not
     // move it on, which would leave the handle's bits for the body to release
@@ -3024,6 +3049,10 @@ inline void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
             auto d = MakeDef(i);
             d->assigned = d->maybeassigned = false;
             Finish(d, ann, nullptr, nullptr);
+            if (!FilledInPlace(ann)) continue;
+            // Declared in a loop's body, it is filled anew by each iteration.
+            erase_if(cur.fills, [&](const Fill &f) { return f.var == d; });
+            fillused = true;
         }
         return;
     }
@@ -3120,7 +3149,7 @@ inline void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
                 // which CheckValue keeps.
                 if (!ann && IsNonFixedLValue(v)) vd->inits[i] = AutoRef(vd->inits[i], v);
                 // A declaration without a type takes over a linear value
-                // that nothing holds yet (docs/design/ownership.md 4.3),
+                // that nothing holds yet (§5.5),
                 // and none that a variable holds (LinearVarNamed).
                 if (!ann && v.type && !v.isnull && !v.emptyarr && (linearused || v.type->lq) &&
                     HoldsLinear(v.type)) {
@@ -3446,6 +3475,8 @@ inline void TypeCheck::CheckAssign(Assign *a) {
             if (lv.var->type->lq && LinearEmptyable(lv.var->type) && HoldsNothing(a->rhs))
                 lv.var->lin.state = LS_EMPTY;
         }
+    } else if (lv.basevar && !lv.basevar->assigned) {
+        NoteFillWrite(a->lval);
     }
 }
 
@@ -4188,6 +4219,14 @@ inline void TypeCheck::NoteOuterRead(VarDef *vd) {
 inline void TypeCheck::NoteEffect(int bits) {
     if (!bits) return;
     if (auto sp = CurRealFrame().spec) sp->effects |= bits;
+    if (auto sf = Writer()) sf->texteffects |= bits;
+}
+
+// The function whose text is being checked: of a block, the one it was
+// written in. Null in a global's initializer.
+inline SFunction *TypeCheck::Writer() {
+    auto sf = frames.back().sf;
+    return sf && sf->coro ? sf->coro : sf;
 }
 
 inline void TypeCheck::NoteOpaque() {
@@ -4200,6 +4239,7 @@ inline void TypeCheck::PropagateEffects(FnSpec *callee) {
     auto sp = CurRealFrame().spec;
     if (!sp || !callee || callee == sp) return;
     sp->callees.insert(callee);
+    if (auto sf = Writer()) sf->textcalls.insert(callee);
     sp->effects |= callee->effects;
     sp->opaque = sp->opaque || callee->opaque;
     for (auto v : callee->outerwrites) {
@@ -4379,7 +4419,9 @@ inline void TypeCheck::NoteOuterLoads(const Roots &r) {
 // names, and out of what those hold in turn: a holder's contents, those of
 // a root struct's fields, the slice a slice variable is bound to, on to
 // where no record says more and the root stands as a bound (HeldInAll).
-inline Roots TypeCheck::ReachHeld(const Roots &held, bool distinct) {
+// For distinct arguments and byte views, include what each bound leads to
+// as well (`followbounds`).
+inline Roots TypeCheck::ReachHeld(const Roots &held, bool followbounds) {
     vector<RootAlt> work(held.alts.begin(), held.alts.end());
     set<VarDef *> seen;
     Roots reach;
@@ -4389,10 +4431,10 @@ inline Roots TypeCheck::ReachHeld(const Roots &held, bool distinct) {
         work.pop_back();
         reach.Add(a);
         auto r = a.root;
-        if (!r || IsTemp(r) || (!a.exact && !distinct) || !seen.insert(r).second) continue;
+        if (!r || IsTemp(r) || (!a.exact && !followbounds) || !seen.insert(r).second) continue;
         // A parameter's class bounds its caller's contents. Stores through
         // the class in this activation can add new paths beyond that bound.
-        if (distinct) {
+        if (followbounds) {
             for (auto c : r->components) if (c) work.push_back({ c, true });
             if (IsClassRoot(r)) {
                 if (auto stores = containerstores.find(r))
@@ -4400,13 +4442,16 @@ inline Roots TypeCheck::ReachHeld(const Roots &held, bool distinct) {
                         auto &e = storeevents[k];
                         work.push_back({ e.root, e.exact });
                     }
-                if (r->heldslice)
+                if (r->heldslice) {
+                    NoteEnvRead(r->heldslice);
                     for (auto &n : r->heldslice->ref.alts) work.push_back(n);
+                }
             } else if (r->componentowner) {
+                NoteEnvRead(r);
                 for (auto &n : r->contents.alts) work.push_back(n);
             }
         }
-        if (r->type && IsRefOrSlice(r->type) && !r->componentowner) {
+        if (IsBoundVar(r)) {
             if (r->refrootknown)
                 for (auto &n : RefProvOf(r).alts) work.push_back(n);
             continue;
@@ -4793,7 +4838,7 @@ inline string TypeCheck::ClassParamName(VarDef *w) {
 }
 
 // The body once checked: what it and its callees do beside writing what
-// they own (R3 to R5 of docs/design/child_threads.md §4.3), the reductions'
+// they own (§11.3), the reductions'
 // other mentions, and the race a free read of a captured array that may
 // alias a written one would be.
 inline void TypeCheck::CheckParBody(ForLoop *x, ParBody &pb) {

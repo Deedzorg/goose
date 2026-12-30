@@ -1,4 +1,4 @@
-"""The language server, `goose lsp` (docs/design/language_server.md), driven
+"""The language server, `goose lsp` (docs/implementation.md §12), driven
 over its own protocol: a client of this runner's starts it on a pipe,
 initializes with test/lsp/basics.goose as its entry file, opens it, waits
 for its diagnostics, and asks what its `// lsp:` lines say to ask, comparing
@@ -850,7 +850,7 @@ def check_lsp_protocol(exe, base):
     igtext = integer_generics.read_text(encoding="utf-8")
     queries(integer_generics, igtext, open_fixture(integer_generics, igtext))
 
-    # Roots as files open and close (docs/design/language_server.md §4),
+    # Roots as files open and close (docs/implementation.md §12),
     # judged by the diagnostics an editor has once a request has had the
     # analyses due run, and by the queries answering. A module with an
     # error, opened alone, is a root of its own; a program opened after it
@@ -957,7 +957,7 @@ def check_lsp_protocol(exe, base):
         raise RuntimeError(f"goose lsp exited with {code}:\n{tc.decode(client.p.stderr.read())}")
 
     # Two programs importing one module, both entry files of a client of
-    # their own (docs/design/language_server.md §10): the module's twice is
+    # their own (docs/implementation.md §12): the module's twice is
     # renamed, and its references and callers found, in both programs, each
     # place once, though the first program's analysis answers for the
     # module; and its second half, which only a generic function the second
@@ -1051,7 +1051,50 @@ def check_lsp_protocol(exe, base):
     check_position_encodings(exe, fixtures, fail)
     check_unchanged_and_checkfree(exe, base / "unchanged_and_checkfree", fail)
     check_requires(exe, base / "requires", fail)
+    check_ensures(exe, base / "ensures", fail)
+    check_definite_failure(exe, base / "definite", fail)
+    check_abortfree(exe, base / "abortfree", fail)
+    check_global_view(exe, base / "global_view", fail)
     check_shader_includes(exe, base / "shader_includes", fail)
+
+
+def check_global_view(exe, base, fail):
+    """Later stores affect earlier calls, including in unsaved buffers.
+    Hover and definition use the same declarations as the final check."""
+    base.mkdir(parents=True, exist_ok=True)
+    main = base / "main.goose"
+    text = ("struct View { bytes: const u8[:] }\n"
+            "var a: i64[>..] = [1, 2, 3, 4];\n"
+            'var first = View { "abcdefgh" };\n'
+            'var second = View { "abcdefgh" };\n'
+            "fn mix(s: const u8[:], o: i64[:]) { par for i in o.len { o[i] = s[3 - i]; } }\n"
+            "fn go() { mix(first.bytes, a[..]); }\n"
+            "fn main() { go(); first.bytes = bytes_of(a); go(); print(a); }\n")
+    main.write_text(text, encoding="utf-8", newline="\n")
+    client = Client(exe, base)
+    client.request("initialize", {"processId": None, "rootUri": uri_of(base), "capabilities": {},
+                                  "initializationOptions": {"entryFiles": [str(main)]}})
+    client.send("initialized", {}, request=False)
+    client.send("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(main), "languageId": "goose", "version": 1, "text": text}}, request=False)
+    found = client.diagnostics_for(uri_of(main), lambda d: len(d) > 0)
+    if len(found) != 1 or "may alias parameter o" not in found[0]["message"]:
+        fail("global byte view", found)
+    client.send("textDocument/didChange", {
+        "textDocument": {"uri": uri_of(main), "version": 2},
+        "contentChanges": [{"text": text.replace("first.bytes =", "second.bytes =")}]}, request=False)
+    if client.diagnostics_for(uri_of(main), lambda d: not d):
+        fail("unrelated global byte view", "still reported")
+    pos = {"textDocument": {"uri": uri_of(main)}, "position": {"line": 5, "character": 11}}
+    hover = client.request("textDocument/hover", pos)
+    if "fn mix" not in json.dumps(hover):
+        fail("global byte view hover", hover)
+    definition = client.request("textDocument/definition", pos)
+    if not definition or definition["range"]["start"]["line"] != 4:
+        fail("global byte view definition", definition)
+    client.request("shutdown", None)
+    client.send("exit", request=False)
+    client.p.wait(timeout=30)
 
 
 def check_shader_includes(exe, base, fail):
@@ -1107,6 +1150,118 @@ def check_requires(exe, base, fail):
     folds = sorted((r["startLine"], r["endLine"]) for r in got or [])
     if folds != [(2, 6), (4, 6)]:
         fail("folding of a body behind a requires clause", folds)
+    client.request("shutdown", None)
+    client.send("exit", request=False)
+    client.p.wait(timeout=30)
+
+
+def check_ensures(exe, base, fail):
+    """A return that does not prove an `ensures` clause is an error in the
+    editor, and the results the clause names can be hovered and renamed."""
+    base.mkdir(parents=True, exist_ok=True)
+    main = base / "main.goose"
+    main.write_text("fn size(xs: i64[:]) -> n: i64, ok: bool ensures 0 <= n && n <= xs.len { return xs.len, true; }\n"
+                    "fn next(i: i64) -> at: i64 ensures at > 0 { i + 1 }\n"
+                    "fn main() { let n, _ = size([1, 2]); print(n + next(3)); }\n",
+                    encoding="utf-8", newline="\n")
+    client = Client(exe, base)
+    client.request("initialize", {"processId": None, "rootUri": uri_of(base), "capabilities": {},
+                                  "initializationOptions": {"entryFiles": [str(main)]}})
+    client.send("initialized", {}, request=False)
+    found = client.diagnostics_for(uri_of(main), lambda d: len(d) > 0)
+    if [d["range"]["start"]["line"] for d in found] != [1] or "ensures `at > 0`" not in found[0]["message"]:
+        fail("ensures diagnostic", found)
+
+    def ask(method, line, character, **more):
+        return client.request("textDocument/" + method, {
+            "textDocument": {"uri": uri_of(main)}, "position": {"line": line, "character": character}, **more})
+
+    got = ask("hover", 2, 24)
+    if not got or "-> n: i64, ok: bool ensures 0 <= n && n <= xs.len" not in got["contents"]["value"]:
+        fail("hover shows an ensures clause", got)
+    for character in (23, 53, 58):
+        got = ask("hover", 0, character)
+        if not got or "result n: i64" not in got["contents"]["value"]:
+            fail("hover on a named result", got)
+    got = ask("definition", 0, 58)
+    if not got or got["range"]["start"] != {"line": 0, "character": 23}:
+        fail("definition of a named result", got)
+    got = ask("rename", 0, 58, newName="count")
+    edits = [e for file in ((got or {}).get("changes") or {}).values() for e in file]
+    if sorted((e["range"]["start"]["line"], e["range"]["start"]["character"]) for e in edits) != [
+            (0, 23), (0, 53), (0, 58)]:
+        fail("rename of a named result", got)
+    client.request("shutdown", None)
+    client.send("exit", request=False)
+    client.p.wait(timeout=30)
+
+
+def check_definite_failure(exe, base, fail):
+    """An index that can only fail is an error in the editor, under all of its
+    text, in a program that makes no claims, and goes once it is fixed."""
+    base.mkdir(parents=True, exist_ok=True)
+    main = base / "main.goose"
+    text = ("fn last(xs: i64[:]) -> i64 { xs[xs.len] }\n"
+            "fn main() { let xs = [1, 2]; print(last(xs[..])); }\n")
+    main.write_text(text, encoding="utf-8", newline="\n")
+    client = Client(exe, base)
+    client.request("initialize", {"processId": None, "rootUri": uri_of(base), "capabilities": {},
+                                  "initializationOptions": {"entryFiles": [str(main)]}})
+    client.send("initialized", {}, request=False)
+    client.send("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(main), "languageId": "goose", "version": 1, "text": text}}, request=False)
+    found = client.diagnostics_for(uri_of(main), lambda d: len(d) > 0)
+    if (len(found) != 1 or "this index can only fail" not in found[0]["message"] or
+            found[0]["range"] != {"start": {"line": 0, "character": 29}, "end": {"line": 0, "character": 39}}):
+        fail("definite failure diagnostic", found)
+    client.send("textDocument/didChange", {
+        "textDocument": {"uri": uri_of(main), "version": 2},
+        "contentChanges": [{"text": text.replace("xs.len]", "xs.len - 1]")}]}, request=False)
+    if client.diagnostics_for(uri_of(main), lambda d: not d):
+        fail("definite failure fixed", "still reported")
+    client.request("shutdown", None)
+    client.send("exit", request=False)
+    client.p.wait(timeout=30)
+
+
+def check_abortfree(exe, base, fail):
+    """What an abortfree function may abort on is an error in the editor, bounds
+    checks and the rest at once, goes once it is fixed, and a hover shows the
+    claim."""
+    base.mkdir(parents=True, exist_ok=True)
+    main = base / "main.goose"
+    text = ("abortfree fn share(xs: i64[:], n: i64) -> i64 {\n"
+            "    xs[n] / n\n"
+            "}\n"
+            "fn main() { let xs = [1, 2]; print(share(xs[..], hardware_threads()));\n"
+            "    abortfree fn halve(i: i64) -> i64 { i / 2 }\n"
+            "    print(halve(6));\n"
+            "}\n")
+    main.write_text(text, encoding="utf-8", newline="\n")
+    client = Client(exe, base)
+    client.request("initialize", {"processId": None, "rootUri": uri_of(base), "capabilities": {},
+                                  "initializationOptions": {"entryFiles": [str(main)]}})
+    client.send("initialized", {}, request=False)
+    client.send("textDocument/didOpen", {"textDocument": {
+        "uri": uri_of(main), "languageId": "goose", "version": 1, "text": text}}, request=False)
+    found = client.diagnostics_for(uri_of(main), lambda d: len(d) > 0)
+    if [d["range"]["start"] for d in found] != [{"line": 1, "character": 6}, {"line": 1, "character": 10}] or \
+            not all("abortfree fn share" in d["message"] for d in found):
+        fail("abortfree diagnostics", found)
+    client.send("textDocument/didChange", {
+        "textDocument": {"uri": uri_of(main), "version": 2},
+        "contentChanges": [{"text": text.replace("xs[n] / n", "if n > 0 && n < xs.len { xs[n] / n } else { 0 }")}]},
+        request=False)
+    if client.diagnostics_for(uri_of(main), lambda d: not d):
+        fail("abortfree fixed", "still reported")
+    hover = client.request("textDocument/hover", {
+        "textDocument": {"uri": uri_of(main)}, "position": {"line": 3, "character": 36}})
+    if "abortfree fn share" not in json.dumps(hover):
+        fail("abortfree hover", hover)
+    hover = client.request("textDocument/hover", {
+        "textDocument": {"uri": uri_of(main)}, "position": {"line": 5, "character": 11}})
+    if "abortfree fn halve" not in json.dumps(hover):
+        fail("nested abortfree hover", hover)
     client.request("shutdown", None)
     client.send("exit", request=False)
     client.p.wait(timeout=30)
@@ -1975,7 +2130,7 @@ def check_file_uris(exe, base, fail):
 
 
 def check_position_encodings(exe, fixtures, fail):
-    """Position encodings (docs/design/language_server.md §10): a client
+    """Position encodings (docs/implementation.md §12): a client
     offering UTF-8 gets byte columns, and one that does not, UTF-16 units,
     in what it asks and in what it is told. Each client opens
     encodings.goose, whose names follow characters that differ in the two."""
