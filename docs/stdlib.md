@@ -49,12 +49,12 @@ through `extern fn` (spec §7.10):
 * the physics layer behind `physics`, which is in the
   [goose_physics](https://github.com/aardappel/goose_physics) package.
 
-Both packages live in separate repositories. The design and rationale are
-described in `design/stdlib_design.md` and in each package's documentation:
+Both packages live in separate repositories, with documentation of their own:
 [docs/gfx.md](https://github.com/aardappel/goose_gfx/blob/main/docs/gfx.md),
 [docs/ui.md](https://github.com/aardappel/goose_gfx/blob/main/docs/ui.md), [docs/audio.md](https://github.com/aardappel/goose_gfx/blob/main/docs/audio.md) and
 [docs/physics.md](https://github.com/aardappel/goose_physics/blob/main/docs/physics.md).
-This document is the API reference.
+This document is the API reference; the principles behind the library, and
+what may be added to it, are in `design/stdlib_design.md`.
 
 For **text rendering, fonts and game HUDs**, start with
 [`ui`](#text-rendering-and-game-huds), which renders over `gfx`. For external
@@ -238,9 +238,9 @@ fn hash(k: key) -> u64 { hash_combine(hash(k.a), hash(k.b)) }
 ```goose
 struct rng { s: u64 }                    // splitmix64; the seed is the state
 fn rand_u64(r: rng&) -> u64
-fn rand_int(r: rng&, n: i64) -> i64      // uniform in [0, n), without modulo bias; asserts n > 0
-fn rand_range(r: rng&, size: i64) -> i64            // uniform in [0, size); asserts size > 0
-fn rand_range(r: rng&, lo: i64, size: i64) -> i64   // uniform in [lo, lo + size); asserts size > 0
+fn rand_int(r: rng&, n: i64) -> i64      // uniform in [0, n), without modulo bias; requires n > 0
+fn rand_range(r: rng&, size: i64) -> i64            // uniform in [0, size); requires size > 0
+fn rand_range(r: rng&, lo: i64, size: i64) -> i64   // uniform in [lo, lo + size); requires size > 0
 fn rand_flt(r: rng&) -> f64              // uniform in [0, 1), 53 bits
 fn rand_f32(r: rng&) -> f32              // uniform in [0, 1), 24 bits
 fn rand_gaussian(r: rng&) -> f64         // standard normal distribution: mean 0, variance 1
@@ -272,18 +272,18 @@ results.
 
 ```goose
 fn each_rev<T, F>(xs: const T[:])              // F(x), last to first
-fn each_chunk<T, F>(xs: T[:], n: i64)          // F(chunk: T[:], i); asserts n > 0; last chunk may be short
+fn each_chunk<T, F>(xs: T[:], n: i64)          // F(chunk: T[:], i); requires n > 0; last chunk may be short
 fn find<T, F>(xs: T[:]) -> T?                  // first x with F(x), as a reference
 fn find_index<T, F>(xs: const T[:]) -> i64
 fn position<T>(xs: const T[:], v: T) -> i64    // first i with xs[i] == v
 fn contains<T>(xs: const T[:], v: T) -> bool
 fn any<T, F>(xs: const T[:]) -> bool           fn all<T, F>(xs: const T[:]) -> bool
 fn count<T, F>(xs: const T[:]) -> i64          // number of x with F(x)
-fn min<T>(xs: const T[:]) -> T                 // asserts xs.len > 0; min(xs) { a, b => ... } too
-fn max<T>(xs: const T[:]) -> T
+fn min<T>(xs: const T[:]) -> T                 // requires xs.len > 0; min(xs) { a, b => ... } too
+fn max<T>(xs: const T[:]) -> T                 // requires xs.len > 0
 fn min_by<T, F>(xs: const T[:]) -> i64         // index of the smallest F(x); -1 if empty
 fn max_by<T, F>(xs: const T[:]) -> i64
-fn last<T>(xs: T[:]) -> T&                     // asserts xs.len > 0
+fn last<T>(xs: T[:]) -> T&                     // requires xs.len > 0
 fn lower_bound<T, F>(xs: const T[:]) -> i64    // first i with !F(xs[i]); F true on a prefix
 fn binary_search<T>(xs: T[:], v: T) -> i64, bool   // sorted by < (or { a, b => ... }): position, found
 fn find<T>(xs: T[:], sub: T[:]) -> i64         // first occurrence of a subsequence, -1 if none
@@ -298,7 +298,18 @@ compare a whole subsequence only where its first element matches.
 `index_of` is the builtin that turns an element reference into its index.)
 `min(xs)`, `max(xs)`, `min_by` and `max_by` keep no bounds check, so a
 `checkfree` function (spec §7.14) can call them, the comparator forms with
-a comparator that keeps none either.
+a comparator that keeps none either. `min`, `max` and `last` require an array
+that is not empty: in `checkfree` code the call has to show it, as after
+`if xs.len == 0 { return; }`, and elsewhere a call that does not is checked
+at run time ([`requires`](reference.md#requires)).
+
+The functions that return a position promise its range, so that a caller
+which tests for -1, or for the length, needs no check to use it
+([`ensures`](reference.md#ensures)): `find_index`, `position`, `min_by` and
+`max_by` return -1 or an index, `lower_bound` and `binary_search` 0 to
+`xs.len`, `find` and `rfind` -1 to `xs.len`. `count`, `filter`, `trim` and
+its two halves promise no more than `xs.len`, `split` at least one part, and
+`rand_int(r, n)` and `rand_range(r, n)` 0 to `n - 1`.
 
 ```goose
 let big = xs.find() { it > 100 };
@@ -317,7 +328,7 @@ fn find_any(s: const u8[:], set: const ByteSet&) -> i64
                                                 // first i with s[i] in the set, -1 if none
 fn find_pair(s: u8[:], a: const ByteSet&, d: i64, b: const ByteSet&) -> i64
                                                 // first i with s[i] in a and s[i + d] in b
-                                                // (i + d < s.len), -1 if none; d >= 0
+                                                // (i + d < s.len), -1 if none; requires d >= 0
 ```
 
 These functions scan in the runtime. On x86-64 they test 16 bytes at a time
@@ -369,7 +380,7 @@ let total = fold(xs, 0.0) { a, x => a + x };
 
 ```goose
 fn fill<T>(xs: T[:], v: T)
-fn copy_from<T>(dst: T[:], src: T[:])           // equal lengths; first to last
+fn copy_from<T>(dst: T[:], src: T[:])           // requires equal lengths; first to last
 fn copy_into<T>(dst: T[:], src: T[:])           // deprecated name of copy_from; a call warns
 fn reverse<T>(xs: T[:])
 fn sort<T>(xs: T[:])                            // by <; sort(xs) { a, b => ... } by the block
@@ -537,7 +548,7 @@ if cmd.len > 1 && cmd[0] == "take" { take(cmd[cmd.len - 1]); }
 ```
 
 `format_uleb` and `parse_uleb` write and read the length prefix used by
-serialized images (`design/serialization.md`). Writing the prefix separately
+serialized images ([reference §23](reference.md#23-serialization)). Writing the prefix separately
 lets a program save a `bytes_of` view without first copying it into an image.
 Reading the prefix tells a stream reader how many payload bytes to expect.
 
@@ -748,7 +759,7 @@ root struct slot_pool<T> {
     free_slots: i64[>..<] = []
 }
 
-fn alloc_index<T>(pool: slot_pool<T>&, value: T) -> i64
+fn alloc_index<T>(pool: slot_pool<T>&, value: T) -> i64    // ensures an index of pool.items
 fn alloc_ref<T>(pool: slot_pool<T>&, value: T) -> T&
 fn alloc_with<T, F>(pool: slot_pool<T>&) -> T&
 fn alloc_index_with<T, F>(pool: slot_pool<T>&) -> i64
@@ -837,7 +848,8 @@ Pool-relative values with ordinary links are copyable and work with `alloc_ref`.
 Self-relative values and `self` initializers use `alloc_with` to construct at
 the allocated slot.
 A root owner cannot be copied to a worker; worker-local pools are allowed.
-See [the migration plan](design/root_structs.md#separate-follow-up-reusable-pools-in-the-stdlib).
+[What still keeps `reusable` in the language](design/root_structs.md#what-still-keeps-reusable-in-the-language)
+says how that could change.
 
 **Linear handles** (experimental, [reference §14](reference.md#linear-handles)):
 
@@ -1431,8 +1443,11 @@ fn days_in_month(y: i64, m: i64) -> i64
 fn date_ok(y: i64, m: i64, d: i64) -> bool
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64
 fn civil_from_days(z: i64) -> i64, i64, i64
+fn weekday(z: i64) -> i64
 fn format_time(out: u8[>..]&, t: i64)
+fn format_time_ns(out: u8[>..]&, ns: i64)
 fn parse_time(s: const u8[:]) -> i64, bool
+fn parse_time_ns(s: const u8[:]) -> i64, bool
 ```
 
 The day conversions use the proleptic Gregorian calendar, where day 0 is
@@ -1440,12 +1455,19 @@ The day conversions use the proleptic Gregorian calendar, where day 0 is
 and negative years. `days_in_month` returns the length of a month, or 0
 for a month outside 1 through 12; `date_ok` checks whether the three
 fields form a valid date. `days_from_civil` aborts for an invalid date,
-so call `date_ok` first for untrusted fields. Both day conversions use
-ordinary `i64` arithmetic, which can overflow for extreme inputs.
+so call `date_ok` first for untrusted fields. `weekday` returns the day
+of the week for day `z`, from `0` (Sunday) through `6` (Saturday; day 0,
+1970-01-01, is `4`, Thursday), and works across the full `i64` range.
+`days_from_civil` and `civil_from_days` use ordinary `i64` arithmetic,
+which can overflow for extreme inputs.
 
 `format_time` appends `YYYY-MM-DDTHH:MM:SSZ` to the caller's builder.
 Its input is whole Unix seconds, in UTC years 0000 through 9999
-(inclusive); a timestamp outside this range aborts.
+(inclusive); a timestamp outside this range aborts. `format_time_ns`
+appends `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ` for Unix nanoseconds, as
+returned by `os`'s `time_ns()`. Every `i64` nanosecond count falls within
+UTC years 1677 through 2262 (`1677-09-21T00:12:43.145224192Z` through
+`2262-04-11T23:47:16.854775807Z`), so `format_time_ns` never aborts.
 
 `parse_time` reads a whole RFC 3339 timestamp with `Z` (or `z`) or a
 numeric offset `+HH:MM` / `-HH:MM`, accepting `T`, `t` or a single space
@@ -1454,8 +1476,13 @@ whole Unix seconds in UTC and a trailing success flag. The written year
 must have four digits (0000 through 9999); invalid dates or malformed
 text return `0, false`, as do offsets that put the UTC timestamp outside
 the range of `format_time`. Thus every successful parse can be formatted.
+`parse_time_ns` accepts the same RFC 3339 syntax, scales up to nine
+fractional digits into nanoseconds (validating and truncating any digits
+beyond nine), and returns Unix nanoseconds in UTC; instants outside the
+`i64` nanosecond range return `0, false`.
 A possible leap second at 23:59:60 UTC on June 30 or December 31 maps to
-the preceding second, :59. The parser does
+the preceding second, :59 (preserving any fractional digits in
+`parse_time_ns`). The parser does
 not keep a historical leap-second table. There is no local time or named
 time zone conversion.
 
@@ -1469,6 +1496,15 @@ fn main() {
     var text: u8[>..] = [];
     time::format_time(text, t);
     print(text);                           // 2026-10-24T12:00:00Z
+
+    let ns, ns_ok = time::parse_time_ns("2026-10-24T14:30:00.25+02:30");
+    if !ns_ok { abort("invalid timestamp"); }
+    var ns_text: u8[>..] = [];
+    time::format_time_ns(ns_text, ns);
+    print(ns_text);                        // 2026-10-24T12:00:00.250000000Z
+
+    let day = time::days_from_civil(2026, 10, 24);
+    print(time::weekday(day));             // 6
 }
 ```
 
@@ -1709,7 +1745,7 @@ of any field. Records end at LF or CRLF, except that the last record does not
 need to. An empty line is a record of one empty field, and a header is a record
 like any other. Spaces around a field are part of it. `sep` may be any byte
 except a quote or a line break, such as `';'`, or `'\t'` for tab-separated
-values.
+values; the function [`requires`](reference.md#requires) that.
 
 `each_record` returns `-1` on success. On failure it stops at the first
 malformed record, after passing every earlier record to its block (the block
